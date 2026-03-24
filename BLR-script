@@ -1,0 +1,2654 @@
+-- Denzel's Comfort script
+-- v9.3 — full rebuild: draggable stats, OP aim window, dribble range, shot arrow, vision
+
+-- ================================================================
+--  KILL OLD INSTANCE  — if script re-runs, destroy previous session
+-- ================================================================
+if getgenv()._DenzelComfortCleanup then
+    pcall(getgenv()._DenzelComfortCleanup)
+    getgenv()._DenzelComfortCleanup = nil
+    task.wait(0.05)
+end
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local TeleportService   = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Camera            = workspace.CurrentCamera
+
+local L = Players.LocalPlayer
+local GUI_OPEN = true
+
+-- ================================================================
+--  KEYBINDS
+-- ================================================================
+getgenv().KeyBinds = {
+    ToggleDribble = Enum.KeyCode.U,
+    ToggleMenu    = Enum.KeyCode.RightAlt,
+    ToggleKeybind = Enum.KeyCode.K,
+}
+local KB = getgenv().KeyBinds
+
+-- ================================================================
+--  SETTINGS
+-- ================================================================
+getgenv().AutoDribbleSettings = {
+    EnabledAnim = false, EnabledNoAnim = false,
+    DetectMoveAnims = false, range = 35, touchRange = 2,
+    dribRange = 15,  -- auto-dribble range 0-50, auto-adjusts with ping
+}
+local S = getgenv().AutoDribbleSettings
+
+local VS = {
+    TrajectoryEnabled = false, BallPredEnabled = false,
+    BallPredShowDist  = true,
+    AimMode = "humanoid",      AimLineLen = 60,  -- kept for compat
+    -- OP Aim Line (primary aim)
+    AimEnabled      = false,  -- unused, compat only
+    AimEnabledOP = false,      AimLineLenOP  = 80,
+    AimColorBall = Color3.fromRGB(255,200,0), AimColorNBall = Color3.fromRGB(0,240,220),
+    StyleEnabled = false,      StyleBallOnly = false,
+    StreamProof  = false,
+}
+
+local UI_OPTS = {
+    Watermark      = true,
+    KeybindList    = true,  NotifSound = true,  NotifSoundId = 129797567433050,
+    Anonymous      = false, RemoveLabels = false,
+    StatsWidget    = true,
+    StatsW         = 400,   -- user-resizable width
+    StatsH         = 30,    -- user-resizable height
+}
+
+-- ================================================================
+--  COLORS
+-- ================================================================
+-- Colors packed into one local to stay under Lua 200-register limit
+local _C={ACCENT=Color3.fromRGB(130,60,255),BG_MAIN=Color3.fromRGB(13,13,17),BG_PANEL=Color3.fromRGB(19,19,25),BG_CARD=Color3.fromRGB(26,26,34),BG_BTN=Color3.fromRGB(36,36,48),TXT_PRI=Color3.fromRGB(225,225,232),TXT_SEC=Color3.fromRGB(110,110,130),TXT_MUT=Color3.fromRGB(55,55,72),OFF_CB=Color3.fromRGB(34,34,46),C_GREEN=Color3.fromRGB(40,210,80),C_BLUE=Color3.fromRGB(90,180,255)}
+
+-- [NEW] OP Aim Line colors
+
+-- ================================================================
+--  ACCENT REGISTRY (for dynamic recolor)
+-- ================================================================
+local _AL={bg={},txt={},fill={},cb={},pill={}}
+
+local function regBG(o)   table.insert(_AL.bg,   o); o.BackgroundColor3 = _C.ACCENT end
+local function regTxt(o)  table.insert(_AL.txt, o); o.TextColor3       = _C.ACCENT end
+local function regFill(o) table.insert(_AL.fill, o); o.BackgroundColor3 = _C.ACCENT end
+local function regCB(cb, gs)
+    table.insert(_AL.cb, {cb=cb, gs=gs})
+    cb.BackgroundColor3 = gs() and _C.ACCENT or _C.OFF_CB
+end
+local function regPill(p, gs)
+    table.insert(_AL.pill, {pill=p, gs=gs})
+    p.BackgroundColor3 = gs() and _C.ACCENT or Color3.fromRGB(42,42,56)
+end
+
+local function setAccent(c)
+    _C.ACCENT = c
+    for _,o in ipairs(_AL.bg)   do pcall(function() o.BackgroundColor3 = _C.ACCENT end) end
+    for _,o in ipairs(_AL.txt) do pcall(function() o.TextColor3       = _C.ACCENT end) end
+    for _,o in ipairs(_AL.fill) do pcall(function() o.BackgroundColor3 = _C.ACCENT end) end
+    for _,e in ipairs(_AL.cb)   do pcall(function() e.cb.BackgroundColor3 = e.gs() and _C.ACCENT or _C.OFF_CB end) end
+    for _,e in ipairs(_AL.pill) do pcall(function() e.pill.BackgroundColor3 = e.gs() and _C.ACCENT or Color3.fromRGB(42,42,56) end) end
+end
+
+-- Refresh all registered pill/checkbox colors (called after quick-bar toggles)
+local function refreshAllPills()
+    for _,e in ipairs(_AL.pill) do pcall(function() e.pill.BackgroundColor3 = e.gs() and _C.ACCENT or Color3.fromRGB(42,42,56) end) end
+    for _,e in ipairs(_AL.cb)   do pcall(function() e.cb.BackgroundColor3   = e.gs() and _C.ACCENT or _C.OFF_CB end) end
+end
+
+-- ================================================================
+--  CHARACTER
+-- ================================================================
+local C, H, M
+local AnimCache = {}
+local function InitChar()
+    C = L.Character or L.CharacterAdded:Wait()
+    H = C:WaitForChild("HumanoidRootPart")
+    M = C:WaitForChild("Humanoid")
+    AnimCache = {}
+    -- Hook HasBall for auto-calibration
+    task.spawn(function()
+        local vals = C:WaitForChild("Values",5)
+        if not vals then return end
+        local hb = vals:WaitForChild("HasBall",5)
+        if not hb then return end
+        hb.Changed:Connect(function(v) if v then onHasBallGained() end end)
+    end)
+end
+InitChar()
+L.CharacterAdded:Connect(InitChar)
+
+local B = ReplicatedStorage.Packages.Knit.Services.BallService.RE.Dribble
+local A = {}
+pcall(function() A = require(ReplicatedStorage.Assets.Animations) end)
+
+local function GetAnim(s)
+    if AnimCache[s] then return AnimCache[s] end
+    if A.Dribbles and A.Dribbles[s] then
+        local anim = Instance.new("Animation")
+        anim.AnimationId = A.Dribbles[s]
+        local track = M:LoadAnimation(anim)
+        AnimCache[s] = track
+        return track
+    end
+end
+
+local function IsOpponent(p)
+    return L.Team and p.Team and L.Team ~= p.Team
+end
+local _cachedPing = 0.05; local _pingTimer = 0
+local function GetPing()
+    return _cachedPing
+end
+-- Update ping cache every 100ms via a separate lightweight loop
+RunService.Heartbeat:Connect(function(dt)
+    _pingTimer = _pingTimer + dt
+    if _pingTimer < 0.1 then return end
+    _pingTimer = 0
+    local ok, p = pcall(function() return L:GetNetworkPing() end)
+    _cachedPing = (ok and p) and math.clamp(p, 0.01, 0.4) or _cachedPing
+end)
+
+-- ================================================================
+--  NOTIFICATIONS
+-- ================================================================
+local notifGui = Instance.new("ScreenGui")
+notifGui.Name="DenzelNotifs"; notifGui.ResetOnSpawn=false
+notifGui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+notifGui.Parent=L:WaitForChild("PlayerGui")
+local notifStack={}
+local _NF={w=270,h=48}
+
+-- Notification sound (persistent, reused)
+local _notifSnd=Instance.new("Sound")
+_notifSnd.SoundId="rbxassetid://5982308538"
+_notifSnd.Volume=0.55; _notifSnd.RollOffMaxDistance=0
+_notifSnd.Parent=L.PlayerGui
+
+local function showNotif(text, active)
+    if VS.StreamProof then return end
+    if UI_OPTS.NotifSound then
+        _notifSnd.SoundId="rbxassetid://"..tostring(UI_OPTS.NotifSoundId or 129797567433050)
+        _notifSnd:Stop(); _notifSnd:Play()
+    end
+    for i=#notifStack,1,-1 do
+        if not notifStack[i] or not notifStack[i].Parent then table.remove(notifStack,i) end
+    end
+    for _,f in ipairs(notifStack) do
+        if f and f.Parent then
+            TweenService:Create(f,TweenInfo.new(0.14,Enum.EasingStyle.Quad),{
+                Position=UDim2.new(1,-(_NF.w+12),0,f.Position.Y.Offset-(_NF.h+5))
+            }):Play()
+        end
+    end
+    local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,_NF.w,0,_NF.h)
+    frame.Position=UDim2.new(1,12,0,18); frame.BackgroundColor3=_C.BG_CARD
+    frame.BackgroundTransparency=0; frame.BorderSizePixel=0; frame.Parent=notifGui
+    Instance.new("UICorner",frame).CornerRadius=UDim.new(0,9)
+    local bar=Instance.new("Frame"); bar.Size=UDim2.new(0,3,1,-8)
+    bar.Position=UDim2.new(0,0,0,4); bar.BorderSizePixel=0; bar.Parent=frame
+    Instance.new("UICorner",bar).CornerRadius=UDim.new(0,3)
+    bar.BackgroundColor3=active==true and _C.C_GREEN or active==false and Color3.fromRGB(80,80,100) or _C.ACCENT
+    local lbl=Instance.new("TextLabel"); lbl.Size=UDim2.new(1,-16,1,0)
+    lbl.Position=UDim2.new(0,12,0,0); lbl.BackgroundTransparency=1
+    lbl.TextColor3=_C.TXT_PRI; lbl.TextSize=11; lbl.Font=Enum.Font.GothamBold
+    lbl.TextXAlignment=Enum.TextXAlignment.Left; lbl.TextWrapped=true
+    lbl.Text=tostring(text); lbl.Parent=frame
+    table.insert(notifStack,frame)
+    TweenService:Create(frame,TweenInfo.new(0.22,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{
+        Position=UDim2.new(1,-(_NF.w+12),0,18)
+    }):Play()
+    task.delay(3.0,function()
+        if not frame.Parent then return end
+        TweenService:Create(frame,TweenInfo.new(0.18),{
+            Position=UDim2.new(1,14,0,frame.Position.Y.Offset),
+            BackgroundTransparency=1
+        }):Play()
+        task.delay(0.2,function()
+            local idx=table.find(notifStack,frame)
+            if idx then table.remove(notifStack,idx) end
+            if frame.Parent then frame:Destroy() end
+        end)
+    end)
+end
+
+-- ================================================================
+--  DRIBBLE CORE  — threat-reactive, animation-visible, ping-aware
+-- ================================================================
+local _DS = {
+    cd          = 1.0,   -- server CD (auto-calibrates, min 1s)
+    lastFire    = 0,
+    fired       = false,
+    cdSamples   = {},
+    lastHasBall = 0,
+    calibrated  = false,
+}
+
+local function onHasBallGained()
+    local now = tick()
+    if _DS.lastHasBall > 0 then
+        local dt = now - _DS.lastHasBall
+        if dt >= 0.85 and dt <= 1.5 then
+            table.insert(_DS.cdSamples, dt)
+            if #_DS.cdSamples > 12 then table.remove(_DS.cdSamples, 1) end
+            local total, weight = 0, 0
+            for i, v in ipairs(_DS.cdSamples) do
+                total = total + v * i; weight = weight + i
+            end
+            _DS.cd = math.max(total / weight, 0.90)
+            _DS.calibrated = true
+        end
+    end
+    _DS.lastHasBall = now
+end
+
+local function GetBallOffset()
+    if not H then return Vector3.new(0, -2.5, 0) end
+    local vel = H.AssemblyLinearVelocity
+    local spd = Vector3.new(vel.X, 0, vel.Z).Magnitude
+    local fwd = H.CFrame.LookVector * Vector3.new(1, 0, 1)
+    if fwd.Magnitude > 0.01 then fwd = fwd.Unit end
+    local bias = math.clamp(spd * 0.07, 0, 1.2)
+    return Vector3.new(fwd.X * bias, -2.5, fwd.Z * bias)
+end
+
+-- Play the dribble animation visibly — always plays, not gated by fired flag
+local function PlayDribbleAnim()
+    local ok, style = pcall(function() return L.PlayerStats.Style.Value end)
+    if not ok or not style then return end
+    local track = GetAnim(style)
+    if not track then return end
+    if track.IsPlaying then track:Stop(0) end
+    track:Play(0.05)
+    track:AdjustSpeed(1.0)
+end
+
+-- FireServer — only call this when a real threat is detected
+local function FireServer()
+    if not (C and C.Values and C.Values.HasBall and C.Values.HasBall.Value) then return end
+    local now  = tick()
+    local ping = GetPing()
+    -- Respect server CD: don't fire faster than 1s (minus ping travel time)
+    local window = _DS.cd - ping - 0.008
+    if window < 0.05 then window = 0.05 end
+    if (now - _DS.lastFire) < window then return end
+
+    -- Reposition ball locally for visual snap
+    local ball = workspace:FindFirstChild("Football")
+    if ball then
+        ball.AssemblyLinearVelocity = Vector3.zero
+        ball.CFrame = H.CFrame * CFrame.new(GetBallOffset())
+    end
+
+    B:FireServer()
+    _DS.lastFire = now
+
+    -- Always play animation after server fire — delay by half-ping for sync
+    if S.EnabledAnim then
+        task.delay(math.clamp(ping * 0.4, 0.008, 0.05), PlayDribbleAnim)
+    end
+end
+
+-- ================================================================
+--  THREAT DETECTION  — dribble fires ONLY when enemy is threatening
+-- ================================================================
+local slideWas    = {}
+local stealLastAt = {}
+local threatActive = {}  -- tracks if enemy is currently in threat zone
+
+local STEAL_NAMES = {
+    "steal","tackle","slide","swipe","intercept",
+    "lunge","challenge","dribble_counter","block","poke","dive"
+}
+local function isStealAnim(name)
+    local low = name:lower()
+    for _, k in ipairs(STEAL_NAMES) do
+        if low:find(k, 1, true) then return true end
+    end
+    return false
+end
+
+-- Cached threat range (recalc every 0.5s, not every frame)
+local _cachedRange = 14
+local _rangeTimer  = 0
+local function getThreatRange()
+    return _cachedRange
+end
+
+-- Per-player character cache (invalidated on character change)
+local _charCache = {}  -- [player] = {root, vals, hum, anim, lastChar}
+local function getCharCache(p)
+    local ch = p.Character
+    if not ch then _charCache[p] = nil; return nil end
+    local c = _charCache[p]
+    if c and c.lastChar == ch then return c end
+    -- rebuild cache for this character
+    local root = ch:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+    local hum  = ch:FindFirstChildOfClass("Humanoid")
+    _charCache[p] = {
+        lastChar = ch,
+        root     = root,
+        vals     = ch:FindFirstChild("Values"),
+        hum      = hum,
+        anim     = hum and hum:FindFirstChildOfClass("Animator"),
+    }
+    return _charCache[p]
+end
+
+-- Cached opponent list (refresh every 2s)
+local _opponents    = {}
+local _opponentTimer= 0
+local function refreshOpponents()
+    _opponents = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= L and IsOpponent(p) then
+            table.insert(_opponents, p)
+        end
+    end
+end
+
+local slideWas     = {}
+local stealLastAt  = {}
+local threatActive = {}
+
+RunService.Heartbeat:Connect(function(dt)
+    -- Refresh opponent list every 2s
+    _opponentTimer = _opponentTimer + dt
+    if _opponentTimer >= 2 then
+        _opponentTimer = 0
+        refreshOpponents()
+    end
+
+    -- Refresh threat range every 0.5s
+    _rangeTimer = _rangeTimer + dt
+    if _rangeTimer >= 0.5 then
+        _rangeTimer = 0
+        local ping = GetPing()
+        _cachedRange = math.clamp(10 + ping * 40, 10, 22)
+    end
+
+    if not (S.EnabledAnim or S.EnabledNoAnim or S.DetectMoveAnims) then return end
+    if not (C and H) then return end
+    if not (C.Values and C.Values.HasBall and C.Values.HasBall.Value) then return end
+
+    local myPos     = H.Position
+    local now       = tick()
+    local range     = _cachedRange
+    local lookahead = GetPing() + 0.025
+    local rangeSq   = range * range   -- compare squared to skip sqrt
+
+    for _, p in ipairs(_opponents) do
+        local cc = getCharCache(p)
+        if not cc then continue end
+
+        local rPos = cc.root.Position
+        local rVel = cc.root.AssemblyLinearVelocity
+
+        -- Squared distance (no sqrt needed for range check)
+        local dx, dy, dz = rPos.X-myPos.X, rPos.Y-myPos.Y, rPos.Z-myPos.Z
+        local dNowSq = dx*dx + dy*dy + dz*dz
+        -- Predicted position
+        local px = rPos.X + rVel.X*lookahead - myPos.X
+        local py = rPos.Y + rVel.Y*lookahead - myPos.Y
+        local pz = rPos.Z + rVel.Z*lookahead - myPos.Z
+        local dPredSq = px*px + py*py + pz*pz
+
+        if math.min(dNowSq, dPredSq) > rangeSq then
+            slideWas[p]     = false
+            threatActive[p] = false
+            continue
+        end
+
+        local fired = false
+        local dNow  = math.sqrt(dNowSq)
+
+        -- 1. Sliding value
+        local vals    = cc.vals
+        local isSlide = vals and vals:FindFirstChild("Sliding") and vals.Sliding.Value == true
+        if isSlide and not slideWas[p] then
+            slideWas[p] = true
+            if not stealLastAt[p] or (now - stealLastAt[p]) > 0.22 then
+                stealLastAt[p] = now; FireServer(); fired = true
+            end
+        end
+        if not isSlide then slideWas[p] = false end
+
+        -- 2. Animation name steal
+        if not fired and S.DetectMoveAnims then
+            if not stealLastAt[p] or (now - stealLastAt[p]) > 0.25 then
+                local anim = cc.anim
+                if anim then
+                    for _, tr in ipairs(anim:GetPlayingAnimationTracks()) do
+                        if tr.IsPlaying and tr.Speed > 0 then
+                            local n = tr.Name or (tr.Animation and tr.Animation.Name) or ""
+                            if isStealAnim(n) then
+                                stealLastAt[p] = now; FireServer(); fired = true; break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 3. Proximity angle
+        if not fired and dNow < range * 0.65 then
+            local spd = rVel.Magnitude
+            if spd > 4 then
+                local dot = ((myPos - rPos) * (1/dNow)):Dot(rVel * (1/spd))
+                if dot > 0.65 and (not stealLastAt[p] or (now - stealLastAt[p]) > 0.35) then
+                    stealLastAt[p] = now; FireServer()
+                end
+            end
+        end
+    end
+end)
+
+-- ================================================================
+--  BALL PREDICTION
+-- ================================================================
+local predFolder=Instance.new("Folder"); predFolder.Name="BallPred"; predFolder.Parent=workspace
+local _PR={ball=nil,glow=nil,bb=nil,lbl=nil,smooth=nil,pulse=0}
+
+-- ================================================================
+--  GK LANDING INDICATOR  (yellow ball on grass showing where shot lands)
+-- ================================================================
+local VS_GK = { Enabled = false }
+local trajInGKBox  -- forward declaration, defined after trajectory setup
+local simLand      -- forward declaration, defined after ball prediction setup
+
+local gkFolder=Instance.new("Folder"); gkFolder.Name="GKHelper"; gkFolder.Parent=workspace
+local _GK={
+    dot=nil, ring=nil, bb=nil, lbl=nil,
+    smooth=nil, pulse=0, lastDir=nil,
+}
+
+local function buildGKMarker()
+    -- Yellow neon ball on ground
+    _GK.dot=Instance.new("Part"); _GK.dot.Name="GKDot"
+    _GK.dot.Shape=Enum.PartType.Ball; _GK.dot.Material=Enum.Material.Neon
+    _GK.dot.Color=Color3.fromRGB(60,140,255)
+    _GK.dot.Size=Vector3.new(2.2,2.2,2.2); _GK.dot.CanCollide=false
+    _GK.dot.Anchored=true; _GK.dot.CastShadow=false; _GK.dot.Transparency=1
+    _GK.dot.Parent=gkFolder
+
+    -- Outer glow ring (flat cylinder)
+    _GK.ring=Instance.new("Part"); _GK.ring.Name="GKRing"
+    _GK.ring.Material=Enum.Material.Neon; _GK.ring.Color=Color3.fromRGB(60,140,255)
+    _GK.ring.Size=Vector3.new(5,0.18,5); _GK.ring.CanCollide=false
+    _GK.ring.Anchored=true; _GK.ring.CastShadow=false; _GK.ring.Transparency=1
+    _GK.ring.Parent=gkFolder
+
+    -- BillboardGui label showing distance
+    _GK.bb=Instance.new("BillboardGui"); _GK.bb.Size=UDim2.new(0,120,0,28)
+    _GK.bb.StudsOffset=Vector3.new(0,2.2,0); _GK.bb.AlwaysOnTop=true
+    _GK.bb.LightInfluence=0; _GK.bb.Enabled=false; _GK.bb.Adornee=_GK.dot; _GK.bb.Parent=gkFolder
+    local bg=Instance.new("Frame"); bg.Size=UDim2.new(1,0,1,0)
+    bg.BackgroundColor3=Color3.fromRGB(25,20,5); bg.BackgroundTransparency=0.25
+    bg.BorderSizePixel=0; bg.Parent=_GK.bb; Instance.new("UICorner",bg).CornerRadius=UDim.new(0,7)
+    _GK.lbl=Instance.new("TextLabel"); _GK.lbl.Size=UDim2.new(1,-4,1,0)
+    _GK.lbl.Position=UDim2.new(0,2,0,0); _GK.lbl.BackgroundTransparency=1
+    _GK.lbl.TextColor3=Color3.fromRGB(100,180,255); _GK.lbl.TextStrokeTransparency=0.2
+    _GK.lbl.TextStrokeColor3=Color3.fromRGB(0,0,0); _GK.lbl.TextSize=12
+    _GK.lbl.Font=Enum.Font.GothamBold; _GK.lbl.Text=""; _GK.lbl.Parent=bg
+end
+buildGKMarker()
+
+local function hideGKMarker()
+    if _GK.dot  then _GK.dot.Transparency=1 end
+    if _GK.ring then _GK.ring.Transparency=1 end
+    if _GK.bb   then _GK.bb.Enabled=false end
+    _GK.smooth=nil
+end
+
+local function updateGKLanding()
+    if not VS_GK.Enabled then hideGKMarker(); return end
+    local ball=workspace:FindFirstChild("Football"); if not ball then hideGKMarker(); return end
+    local vel=ball.AssemblyLinearVelocity; local speed=vel.Magnitude
+    -- Only show when ball is in flight at shot speed
+    if speed < 8 then hideGKMarker(); _GK.smooth=nil; return end
+
+    local landing, capped = simLand(ball.Position, vel)
+    local groundLanding = Vector3.new(landing.X, 0.3, landing.Z)
+
+    -- Smooth lerp for stable position
+    _GK.smooth = _GK.smooth and _GK.smooth:Lerp(groundLanding, capped and 0.50 or 0.35) or groundLanding
+
+    local alpha = math.clamp((speed - 8) / 16, 0, 1)
+    _GK.pulse = _GK.pulse + 0.10
+    local pulseT = 0.25 + math.sin(_GK.pulse) * 0.20
+
+    -- Position dot and ring FLAT on ground
+    _GK.dot.Position = _GK.smooth
+    -- math.pi/2 on X makes the cylinder lie horizontal (flat disc on ground)
+    _GK.ring.CFrame  = CFrame.new(_GK.smooth) * CFrame.Angles(math.pi/2, _GK.pulse * 0.3, 0)
+
+    -- Always blue — show everywhere, no box restriction
+    local blueColor = Color3.fromRGB(60,140,255)
+    _GK.dot.Color  = blueColor
+    _GK.ring.Color = blueColor
+
+    _GK.dot.Transparency  = 1 - alpha * 0.95
+    _GK.ring.Transparency = 1 - alpha * (pulseT + 0.3)
+
+    -- Distance label (from local player's HRP)
+    if H then
+        local dist = math.floor((_GK.smooth - H.Position).Magnitude)
+        _GK.lbl.Text       = "⚽  "..dist.."m"
+        _GK.lbl.TextColor3 = Color3.fromRGB(130,200,255)
+        _GK.bb.Enabled     = true
+    else
+        _GK.bb.Enabled = false
+    end
+end
+
+local function buildPredMarker()
+    _PR.ball=Instance.new("Part"); _PR.ball.Name="PredBall"; _PR.ball.Shape=Enum.PartType.Ball
+    _PR.ball.Material=Enum.Material.Neon; _PR.ball.Color=Color3.fromRGB(255,25,25)
+    _PR.ball.Size=Vector3.new(1,1,1); _PR.ball.CanCollide=false; _PR.ball.Anchored=true
+    _PR.ball.CastShadow=false; _PR.ball.Transparency=1; _PR.ball.Parent=predFolder
+    _PR.glow=Instance.new("Part"); _PR.glow.Name="PredGlow"; _PR.glow.Shape=Enum.PartType.Ball
+    _PR.glow.Material=Enum.Material.Neon; _PR.glow.Color=Color3.fromRGB(255,80,60)
+    _PR.glow.Size=Vector3.new(1.8,1.8,1.8); _PR.glow.CanCollide=false; _PR.glow.Anchored=true
+    _PR.glow.CastShadow=false; _PR.glow.Transparency=1; _PR.glow.Parent=predFolder
+    _PR.bb=Instance.new("BillboardGui"); _PR.bb.Size=UDim2.new(0,100,0,26)
+    _PR.bb.StudsOffset=Vector3.new(0,1.6,0); _PR.bb.AlwaysOnTop=true; _PR.bb.LightInfluence=0
+    _PR.bb.Enabled=false; _PR.bb.Adornee=_PR.ball; _PR.bb.Parent=predFolder
+    local bg=Instance.new("Frame"); bg.Size=UDim2.new(1,0,1,0)
+    bg.BackgroundColor3=Color3.fromRGB(12,12,12); bg.BackgroundTransparency=0.3
+    bg.BorderSizePixel=0; bg.Parent=_PR.bb; Instance.new("UICorner",bg).CornerRadius=UDim.new(0,7)
+    _PR.lbl=Instance.new("TextLabel"); _PR.lbl.Size=UDim2.new(1,-4,1,0)
+    _PR.lbl.Position=UDim2.new(0,2,0,0); _PR.lbl.BackgroundTransparency=1
+    _PR.lbl.TextColor3=Color3.fromRGB(255,120,120); _PR.lbl.TextStrokeTransparency=0.2
+    _PR.lbl.TextStrokeColor3=Color3.fromRGB(0,0,0); _PR.lbl.TextSize=12
+    _PR.lbl.Font=Enum.Font.GothamBold; _PR.lbl.Text=""; _PR.lbl.Parent=bg
+end
+
+local function ensurePred() if not (_PR.ball and _PR.ball.Parent) then buildPredMarker() end end
+
+local function hidePred()
+    if _PR.ball then _PR.ball.Transparency=1 end
+    if _PR.glow then _PR.glow.Transparency=1 end
+    if _PR.bb   then _PR.bb.Enabled=false end
+end
+
+simLand = function(pos,vel)
+    local g=-(workspace.Gravity); local STEP=0.02; local DRAG=0.992
+    local px,py,pz=pos.X,pos.Y,pos.Z; local vx,vy,vz=vel.X,vel.Y,vel.Z
+    local ox,oz=px,pz; local MH2=46*46
+    for _=1,500 do
+        vy=vy+g*STEP; vx=vx*DRAG; vz=vz*DRAG; px=px+vx*STEP; py=py+vy*STEP; pz=pz+vz*STEP
+        if py<=0.5 then return Vector3.new(px,0.5,pz),false end
+        local dx,dz=px-ox,pz-oz
+        if dx*dx+dz*dz>=MH2 then return Vector3.new(px,math.max(py,0.5),pz),true end
+    end
+    return Vector3.new(px,0.5,pz),false
+end
+
+local function updateBallPred()
+    if not VS.BallPredEnabled then hidePred(); return end
+    local ball=workspace:FindFirstChild("Football"); if not ball then hidePred(); return end
+    local vel=ball.AssemblyLinearVelocity; local speed=vel.Magnitude
+    if speed<11 then hidePred(); _PR.smooth=nil; return end
+    ensurePred()
+    local raw,capped=simLand(ball.Position,vel)
+    _PR.smooth=_PR.smooth and _PR.smooth:Lerp(raw,capped and 0.45 or 0.30) or raw
+    _PR.ball.Position=_PR.smooth; _PR.glow.Position=_PR.smooth
+    local alpha=math.clamp((speed-11)/22,0,1)
+    _PR.ball.Transparency=1-alpha*0.88; _PR.pulse=_PR.pulse+0.09
+    _PR.glow.Transparency=1-alpha*(0.44+math.sin(_PR.pulse)*0.18)
+    _PR.ball.Color=Color3.fromRGB(255,25,25)
+    _PR.glow.Color=capped and Color3.fromRGB(255,140,30) or Color3.fromRGB(255,75,55)
+    if VS.BallPredShowDist and H then
+        _PR.lbl.Text=math.floor((_PR.smooth-H.Position).Magnitude).." m"; _PR.bb.Enabled=true
+    else _PR.bb.Enabled=false end
+end
+
+-- ================================================================
+--  TRAJECTORY
+-- ================================================================
+local trajFolder=Instance.new("Folder"); trajFolder.Name="Traj"; trajFolder.Parent=workspace
+local trajSegs={}; local landMark=nil
+
+local function ensureTrajSegs(n)
+    while #trajSegs<n do
+        local s=Instance.new("Part"); s.Material=Enum.Material.Neon
+        s.Color=Color3.fromRGB(255,30,30); s.CanCollide=false; s.Anchored=true
+        s.CastShadow=false; s.Transparency=1; s.Shape=Enum.PartType.Cylinder
+        s.Parent=trajFolder; table.insert(trajSegs,s)
+    end
+end
+
+local function ensureLandMark()
+    if landMark and landMark.Parent then return end
+    landMark=Instance.new("Part"); landMark.Shape=Enum.PartType.Ball
+    landMark.Material=Enum.Material.Neon; landMark.Color=Color3.fromRGB(255,210,0)
+    landMark.Size=Vector3.new(1.1,1.1,1.1); landMark.CanCollide=false
+    landMark.Anchored=true; landMark.CastShadow=false; landMark.Transparency=1
+    landMark.Parent=trajFolder
+end
+
+local function hideTraj()
+    for _,s in ipairs(trajSegs) do s.Transparency=1 end
+    if landMark then landMark.Transparency=1 end
+end
+
+-- GK box: auto-detect goal Z from workspace, fallback to wide hardcoded range
+local function getGoalZBounds()
+    -- Try to find goals by name in workspace
+    local maxZ = 0
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        local n = obj.Name:lower()
+        if (n=="goal" or n:find("goal") or n:find("net") or n:find("post")) and obj:IsA("BasePart") then
+            local z = math.abs(obj.Position.Z)
+            if z > maxZ then maxZ = z end
+        end
+    end
+    if maxZ > 50 then
+        return maxZ - 40, maxZ + 20  -- box starts 40 before goal back wall
+    end
+    return 220, 310  -- wide safe fallback
+end
+
+local _GKz0, _GKz1 = nil, nil
+trajInGKBox = function(pos)
+    if not _GKz0 then _GKz0, _GKz1 = getGoalZBounds() end
+    local absZ = math.abs(pos.Z)
+    return math.abs(pos.X) < 20 and absZ > _GKz0 and absZ < _GKz1
+end
+
+local function updateTrajectory()
+    local ball=workspace:FindFirstChild("Football"); if not ball then hideTraj(); return end
+    local vel=ball.AssemblyLinearVelocity; if vel.Magnitude<8 then hideTraj(); return end
+    local g=-workspace.Gravity; local pos=ball.Position
+    local vx,vy,vz=vel.X,vel.Y,vel.Z; local pts={}
+    for i=1,60 do
+        vy=vy+g*0.05; pos=Vector3.new(pos.X+vx*0.05,pos.Y+vy*0.05,pos.Z+vz*0.05)
+        table.insert(pts,pos)
+        if pos.Y<=0 and i>1 then pts[i]=Vector3.new(pos.X,0.18,pos.Z); break end
+    end
+    local n=#pts; ensureTrajSegs(n-1); ensureLandMark()
+    local landing=pts[n]
+    local inBox=trajInGKBox(landing)
+    local segColor = inBox and Color3.fromRGB(255,210,0) or Color3.fromRGB(255,30,30)
+    local markColor= inBox and Color3.fromRGB(255,210,0) or Color3.fromRGB(255,30,30)
+    for i=1,n-1 do
+        local sg=trajSegs[i]; local len=(pts[i+1]-pts[i]).Magnitude
+        if len<0.01 then sg.Transparency=1 else
+            sg.Color=segColor
+            sg.Size=Vector3.new(len,0.28,0.28)
+            sg.CFrame=CFrame.new((pts[i]+pts[i+1])*0.5,pts[i+1])*CFrame.fromEulerAnglesXYZ(0,math.pi/2,0)
+            sg.Transparency=0.15+math.clamp(i/(n-1)*1.2,0,1)*0.65
+        end
+    end
+    for i=n,#trajSegs do trajSegs[i].Transparency=1 end
+    landMark.Color=markColor; landMark.Position=landing; landMark.Transparency=0.15
+end
+
+-- ================================================================
+--  AIM LINE  (normal — follows ball holder, clears when no holder)
+-- ================================================================
+local _AM={folder=Instance.new("Folder"),parts={},bbs={},holder=nil}
+_AM.folder.Name="Aim"; _AM.folder.Parent=workspace
+
+local function getAimDir(p, root)
+    local v   = root.AssemblyLinearVelocity
+    local vXZ = Vector3.new(v.X, 0, v.Z)
+    if vXZ.Magnitude > 8 then return vXZ.Unit end
+    local look = root.CFrame.LookVector
+    local flat = Vector3.new(look.X, 0, look.Z)
+    if flat.Magnitude > 0.05 then return flat.Unit end
+    return look
+end
+
+local function getAimPart(p)
+    if _AM.parts[p] and _AM.parts[p].Parent then return _AM.parts[p] end
+    local ln=Instance.new("Part"); ln.Shape=Enum.PartType.Cylinder
+    ln.Material=Enum.Material.Neon; ln.Color=Color3.fromRGB(255,255,255)
+    ln.CanCollide=false; ln.Anchored=true; ln.CastShadow=false; ln.Transparency=1; ln.Parent=_AM.folder
+    _AM.parts[p]=ln; return ln
+end
+local function getAimBB(p)
+    if _AM.bbs[p] and _AM.bbs[p].Parent then return _AM.bbs[p] end
+    local bb=Instance.new("BillboardGui"); bb.Size=UDim2.new(0,130,0,28)
+    bb.StudsOffset=Vector3.new(0,4.5,0); bb.AlwaysOnTop=true; bb.Enabled=false; bb.Parent=workspace
+    local tl=Instance.new("TextLabel"); tl.Size=UDim2.new(1,0,1,0); tl.BackgroundTransparency=1
+    tl.TextColor3=Color3.fromRGB(255,255,255); tl.TextStrokeTransparency=0.2
+    tl.TextSize=13; tl.Font=Enum.Font.GothamBold
+    tl.Text=(p.DisplayName or p.Name).." ⚽"; tl.Parent=bb; _AM.bbs[p]=bb; return bb
+end
+local function showAimLine(p,root)
+    local ln=getAimPart(p); local bb=getAimBB(p)
+    local dir=getAimDir(p,root); local look=Vector3.new(dir.X,0,dir.Z)
+    if look.Magnitude<0.01 then look=Vector3.new(0,0,1) end; look=look.Unit
+    local org=root.Position+Vector3.new(0,0.5,0); local tip=org+look*VS.AimLineLen
+    ln.Size=Vector3.new(VS.AimLineLen,0.26,0.26)
+    ln.CFrame=CFrame.new((org+tip)*0.5,tip)*CFrame.fromEulerAnglesXYZ(0,math.pi/2,0)
+    ln.Transparency=0; bb.Adornee=root; bb.Enabled=true
+end
+local function hideAimLine(p)
+    if _AM.parts[p] then _AM.parts[p].Transparency=1 end
+    if _AM.bbs[p] then _AM.bbs[p].Enabled=false end
+end
+local function clearAllAimLines()
+    for p in pairs(_AM.parts) do if _AM.parts[p] then _AM.parts[p].Transparency=1 end end
+    for p in pairs(_AM.bbs) do if _AM.bbs[p] then _AM.bbs[p].Enabled=false end end
+    _AM.holder=nil
+end
+local function updateAimLine()
+    if not VS.AimEnabled then clearAllAimLines(); return end
+    local active=nil
+    for _,p in ipairs(Players:GetPlayers()) do
+        local ch=p.Character; if not ch then continue end
+        local v=ch:FindFirstChild("Values"); local hb=v and v:FindFirstChild("HasBall")
+        if hb and hb.Value==true then active=p; break end
+    end
+    if active and active~=_AM.holder then
+        if _AM.holder then hideAimLine(_AM.holder) end; _AM.holder=active
+    end
+    if _AM.holder then
+        local ch=_AM.holder.Character; local root=ch and ch:FindFirstChild("HumanoidRootPart")
+        if root then showAimLine(_AM.holder,root) else hideAimLine(_AM.holder) end
+    end
+    for p in pairs(_AM.parts) do
+        if not p.Parent then
+            if _AM.parts[p] then _AM.parts[p]:Destroy(); _AM.parts[p]=nil end
+            if _AM.bbs[p] then _AM.bbs[p]:Destroy(); _AM.bbs[p]=nil end
+        end
+    end
+end
+
+-- ================================================================
+--  OP AIM LINE  [NEW]
+--  • Uses camera direction for local player (most accurate)
+--  • Uses body LookVector for other players (can't read their cam)
+--  • Persists on last known holder after they lose the ball
+--  • Only switches when a DIFFERENT player picks up the ball
+--  • Gold  = holder currently has ball
+--  • Cyan  = holder lost ball (persistent lock)
+-- ================================================================
+local _AO={folder=Instance.new("Folder"),parts={},bbs={},holder=nil}
+_AO.folder.Name="AimOP"; _AO.folder.Parent=workspace
+
+-- Direction: local player = real camera. Enemies = HumanoidRootPart LookVector.
+-- NOTE: in Roblox 3rd-person without shiftlock, enemy camera yaw does NOT replicate.
+-- HRP.CFrame.LookVector is the only reliable facing direction available for remote clients.
+local function getAimDirOP(p, root)
+    if p == L then
+        return Camera.CFrame.LookVector
+    end
+    -- For enemies: HRP faces movement/facing direction, always accurate
+    -- Flatten to XZ to avoid vertical tilt
+    local look = root.CFrame.LookVector
+    local flat  = Vector3.new(look.X, 0, look.Z)
+    if flat.Magnitude > 0.05 then return flat.Unit end
+    return look
+end
+
+local function getAimPartOP(p)
+    if _AO.parts[p] and _AO.parts[p].Parent then return _AO.parts[p] end
+    local ln=Instance.new("Part"); ln.Shape=Enum.PartType.Cylinder
+    ln.Material=Enum.Material.Neon; ln.Color=VS.AimColorBall
+    ln.CanCollide=false; ln.Anchored=true; ln.CastShadow=false
+    ln.Transparency=1; ln.Parent=_AO.folder
+    _AO.parts[p]=ln; return ln
+end
+
+local function getAimBBOP(p)
+    if _AO.bbs[p] and _AO.bbs[p].Parent then return _AO.bbs[p] end
+    local bb=Instance.new("BillboardGui"); bb.Size=UDim2.new(0,160,0,22)
+    bb.StudsOffset=Vector3.new(0,5.5,0); bb.AlwaysOnTop=true; bb.Enabled=false; bb.Parent=workspace
+    -- No background frame — pure text with stroke
+    local tl=Instance.new("TextLabel"); tl.Size=UDim2.new(1,0,1,0)
+    tl.BackgroundTransparency=1; tl.TextStrokeTransparency=0; tl.TextStrokeColor3=Color3.fromRGB(0,0,0)
+    tl.TextSize=13; tl.Font=Enum.Font.GothamBold
+    tl.Text=(p.DisplayName or p.Name).." ⚡"; tl.Name="TL"; tl.Parent=bb
+    _AO.bbs[p]=bb; return bb
+end
+
+local function showAimLineOP(p, root, lineColor)
+    local ln=getAimPartOP(p); local bb=getAimBBOP(p)
+    -- Get direction and flatten to XZ plane
+    local rawDir = getAimDirOP(p, root)
+    local look   = Vector3.new(rawDir.X, 0, rawDir.Z)
+    if look.Magnitude < 0.05 then look = root.CFrame.LookVector end
+    look = Vector3.new(look.X, 0, look.Z)
+    if look.Magnitude < 0.01 then look = Vector3.new(0,0,1) end
+    look = look.Unit
+
+    local org = root.Position + Vector3.new(0, 0.3, 0)
+    local tip = org + look * VS.AimLineLenOP
+    ln.Color = lineColor
+    ln.Size  = Vector3.new(VS.AimLineLenOP, 0.28, 0.28)
+    ln.CFrame = CFrame.new((org+tip)*0.5, tip) * CFrame.fromEulerAnglesXYZ(0, math.pi/2, 0)
+    ln.Transparency = 0
+    bb.Adornee = root
+    bb.Enabled = not UI_OPTS.RemoveLabels
+    local tl = bb:FindFirstChild("TL")
+    if tl then tl.TextColor3 = lineColor end
+end
+
+local function hideAimLineOP(p)
+    if _AO.parts[p] then _AO.parts[p].Transparency=1 end
+    if _AO.bbs[p] then _AO.bbs[p].Enabled=false end
+end
+
+local function clearAllAimLinesOP()
+    for p in pairs(_AO.parts) do if _AO.parts[p] then _AO.parts[p].Transparency=1 end end
+    for p in pairs(_AO.bbs) do if _AO.bbs[p] then _AO.bbs[p].Enabled=false end end
+    _AO.holder=nil
+end
+
+local function updateAimLineOP()
+    if not VS.AimEnabledOP then clearAllAimLinesOP(); return end
+
+    -- Scan for who currently holds the ball
+    local currentHolder=nil
+    for _,p in ipairs(Players:GetPlayers()) do
+        local ch=p.Character; if not ch then continue end
+        local v=ch:FindFirstChild("Values"); local hb=v and v:FindFirstChild("HasBall")
+        if hb and hb.Value==true then currentHolder=p; break end
+    end
+
+    -- Only switch when a NEW player picks up the ball (never on ball loss)
+    if currentHolder ~= nil and currentHolder ~= _AO.holder then
+        if _AO.holder then hideAimLineOP(_AO.holder) end
+        _AO.holder = currentHolder
+    end
+
+    -- Draw line on last known holder (persists after they lose ball)
+    if _AO.holder then
+        local ch=_AO.holder.Character
+        local root=ch and ch:FindFirstChild("HumanoidRootPart")
+        if root then
+            -- Check if this player currently has the ball (for color)
+            local hasBall=false
+            if ch then
+                local v=ch:FindFirstChild("Values"); local hb=v and v:FindFirstChild("HasBall")
+                hasBall = hb and hb.Value==true
+            end
+            local lineColor = hasBall and VS.AimColorBall or VS.AimColorNBall
+            showAimLineOP(_AO.holder, root, lineColor)
+        end
+    end
+
+    -- Cleanup dead player references
+    for p in pairs(_AO.parts) do
+        if not p.Parent then
+            if _AO.parts[p] then _AO.parts[p]:Destroy(); _AO.parts[p]=nil end
+            if _AO.bbs[p] then _AO.bbs[p]:Destroy(); _AO.bbs[p]=nil end
+        end
+    end
+end
+
+-- ================================================================
+--  STYLE VIEWER
+-- ================================================================
+local styleBBs={}
+local lastStyleHolder=nil  -- last player who had the ball (for StyleBallOnly)
+
+local function getPlayerStyle(player)
+    local ok,val=pcall(function()
+        local ps=player:FindFirstChild("PlayerStats")
+        if ps then local s=ps:FindFirstChild("Style"); if s then return s.Value end end
+    end)
+    return ok and val or nil
+end
+
+local function getOrMakeStyleBB(player)
+    if styleBBs[player] and styleBBs[player].Parent then return styleBBs[player] end
+    local bb=Instance.new("BillboardGui"); bb.Name="SBB_"..player.Name
+    bb.Size=UDim2.new(0,160,0,22); bb.StudsOffset=Vector3.new(0,6.5,0)
+    bb.AlwaysOnTop=true; bb.Enabled=false; bb.Parent=workspace
+    -- Text only, no background frame
+    local lbl=Instance.new("TextLabel"); lbl.Name="Lbl"; lbl.Size=UDim2.new(1,0,1,0)
+    lbl.BackgroundTransparency=1
+    lbl.TextStrokeTransparency=0; lbl.TextStrokeColor3=Color3.fromRGB(0,0,0)
+    lbl.TextColor3=Color3.fromRGB(200,230,255)
+    lbl.TextSize=13; lbl.Font=Enum.Font.GothamBold; lbl.Text="Style: --"; lbl.Parent=bb
+    styleBBs[player]=bb; return bb
+end
+
+local function updateStyleBBs()
+    if not VS.StyleEnabled then
+        for _,bb in pairs(styleBBs) do if bb then bb.Enabled=false end end; return
+    end
+
+    -- Track current ball holder for StyleBallOnly
+    local currentHolder=nil
+    for _,p in ipairs(Players:GetPlayers()) do
+        local ch=p.Character; if not ch then continue end
+        local v=ch:FindFirstChild("Values"); local hb=v and v:FindFirstChild("HasBall")
+        if hb and hb.Value==true then currentHolder=p; break end
+    end
+    if currentHolder then lastStyleHolder=currentHolder end
+
+    for _,p in ipairs(Players:GetPlayers()) do
+        if p==L then continue end
+        local ch=p.Character; local root=ch and ch:FindFirstChild("HumanoidRootPart")
+        if not root then continue end
+        local bb=getOrMakeStyleBB(p)
+
+        -- StyleBallOnly: only show for last holder
+        if VS.StyleBallOnly and p~=lastStyleHolder then
+            bb.Enabled=false; continue
+        end
+
+        local style=getPlayerStyle(p)
+        if not style then bb.Enabled=false; continue end
+        bb.Adornee=root
+        bb.Enabled = not UI_OPTS.RemoveLabels
+        local lbl=bb:FindFirstChild("Lbl")
+        if lbl then lbl.Text=tostring(style) end
+    end
+end
+
+-- ================================================================
+--  VISION  — Shot Direction Predictor
+--  Yellow ball = shot heading toward GK box  (danger zone)
+--  Red ball    = shot going outside / into goal  (clear)
+-- ================================================================
+-- Vision state packed into one table
+local _VI={enabled=false,smooth=nil,folder=nil,ball=nil,bb=nil,lbl=nil}
+do
+    _VI.folder=Instance.new("Folder"); _VI.folder.Name="Vision"; _VI.folder.Parent=workspace
+    _VI.ball=Instance.new("Part"); _VI.ball.Name="VisionBall"
+    _VI.ball.Shape=Enum.PartType.Ball; _VI.ball.Material=Enum.Material.Neon
+    _VI.ball.Size=Vector3.new(1.2,1.2,1.2); _VI.ball.CanCollide=false
+    _VI.ball.Anchored=true; _VI.ball.CastShadow=false; _VI.ball.Transparency=1
+    _VI.ball.Parent=_VI.folder
+    _VI.bb=Instance.new("BillboardGui"); _VI.bb.Size=UDim2.new(0,90,0,20)
+    _VI.bb.StudsOffset=Vector3.new(0,1.5,0); _VI.bb.AlwaysOnTop=true; _VI.bb.Enabled=false
+    _VI.bb.Parent=_VI.ball
+    _VI.lbl=Instance.new("TextLabel"); _VI.lbl.Size=UDim2.new(1,0,1,0)
+    _VI.lbl.BackgroundTransparency=1; _VI.lbl.TextColor3=Color3.fromRGB(255,255,0)
+    _VI.lbl.TextStrokeTransparency=0.2; _VI.lbl.TextSize=13; _VI.lbl.Font=Enum.Font.GothamBold
+    _VI.lbl.Text="⚠ ON TARGET"; _VI.lbl.Parent=_VI.bb
+end
+local function isInGKBox(pos)
+    if not _GKz0 then _GKz0, _GKz1 = getGoalZBounds() end
+    local absZ = math.abs(pos.Z)
+    return math.abs(pos.X) < 20 and absZ > _GKz0 and absZ < _GKz1
+end
+local function isInGoal(pos)
+    if not _GKz1 then _GKz0, _GKz1 = getGoalZBounds() end
+    return math.abs(pos.X) < 12 and pos.Y < 14 and math.abs(pos.Z) > _GKz1
+end
+
+local function updateVision()
+    if not _VI.enabled then _VI.ball.Transparency=1; _VI.bb.Enabled=false; return end
+    local ball=workspace:FindFirstChild("Football")
+    if not ball then _VI.ball.Transparency=1; _VI.bb.Enabled=false; return end
+    local vel=ball.AssemblyLinearVelocity; local spd=vel.Magnitude
+    -- Only activate when ball is clearly kicked (high speed)
+    if spd < 25 then _VI.ball.Transparency=1; _VI.bb.Enabled=false; return end
+
+    -- Simulate landing quickly (lightweight: max 80 steps)
+    local pos=ball.Position; local vx,vy,vz=vel.X,vel.Y,vel.Z
+    local g=-workspace.Gravity; local landed=nil
+    for _=1,80 do
+        vy=vy+g*0.05; pos=Vector3.new(pos.X+vx*0.05,pos.Y+vy*0.05,pos.Z+vz*0.05)
+        if pos.Y<=0.5 then landed=Vector3.new(pos.X,0.5,pos.Z); break end
+    end
+    if not landed then landed=pos end
+
+    _VI.smooth=_VI.smooth and _VI.smooth:Lerp(landed,0.5) or landed
+    _VI.ball.Position=_VI.smooth
+
+    local onTarget=isInGKBox(_VI.smooth)
+    local inGoal=isInGoal(_VI.smooth)
+
+    if onTarget then
+        _VI.ball.Color=Color3.fromRGB(255,210,0); _VI.ball.Transparency=0.1
+        _VI.lbl.Text="⚠ ON TARGET"; _VI.lbl.TextColor3=Color3.fromRGB(255,210,0)
+        _VI.bb.Enabled=true
+    elseif inGoal then
+        _VI.ball.Color=Color3.fromRGB(255,30,30); _VI.ball.Transparency=0.1
+        _VI.lbl.Text="⚽ GOAL"; _VI.lbl.TextColor3=Color3.fromRGB(255,80,80)
+        _VI.bb.Enabled=true
+    else
+        _VI.ball.Color=Color3.fromRGB(255,30,30); _VI.ball.Transparency=0.25
+        _VI.lbl.Text="off target"; _VI.lbl.TextColor3=Color3.fromRGB(180,80,80)
+        _VI.bb.Enabled=true
+    end
+end
+local watermarkGui=nil; local blurEffect=nil; local darkFrame=nil
+
+-- ================================================================
+--  DRAGGABLE + RESIZABLE STATS WIDGET
+-- ================================================================
+local statsGui = nil; local statsFrame = nil
+local statsWidget=nil; local statsWidget_fpsLbl=nil; local statsWidget_msLbl=nil
+local statsWidget_timeLbl=nil; local statsWidget_nameLbl=nil
+
+local function buildStatsWidget()
+    if statsGui then statsGui:Destroy() end
+    statsGui = Instance.new("ScreenGui"); statsGui.Name = "DenzelStats"
+    statsGui.ResetOnSpawn = false; statsGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    statsGui.DisplayOrder = 998; statsGui.Parent = L:WaitForChild("PlayerGui")
+
+    local W = UI_OPTS.StatsW; local H2 = UI_OPTS.StatsH
+    local f = Instance.new("Frame"); f.Name = "StatsBar"
+    f.Size = UDim2.new(0,W,0,H2)
+    f.Position = UDim2.new(0,6,1,-H2-10)
+    f.BackgroundColor3 = Color3.fromRGB(14,14,20); f.BackgroundTransparency = 0
+    f.BorderSizePixel = 0; f.Active = true; f.ZIndex = 1; f.Parent = statsGui
+    Instance.new("UICorner",f).CornerRadius = UDim.new(0,8)
+    statsFrame = f; statsWidget = f
+
+    local ac = Instance.new("Frame"); ac.Size = UDim2.new(0,3,0,H2-10)
+    ac.Position = UDim2.new(0,5,0.5,-(H2-10)/2); ac.BorderSizePixel=0; ac.ZIndex=2; ac.Parent=f
+    Instance.new("UICorner",ac).CornerRadius = UDim.new(1,0); regBG(ac)
+
+    local fs = math.clamp(math.floor(H2 * 0.38), 9, 16)
+
+    local function mkL(x,w,txt,col)
+        local l = Instance.new("TextLabel"); l.Size = UDim2.new(0,w,1,0)
+        l.Position = UDim2.new(0,x,0,0); l.BackgroundTransparency=1
+        l.TextSize=fs; l.Font=Enum.Font.GothamBold
+        l.TextXAlignment=Enum.TextXAlignment.Center  -- centered
+        l.TextColor3=col; l.Text=txt; l.ZIndex=2; l.Parent=f; return l
+    end
+    local function mkSep(x)
+        local s = Instance.new("Frame"); s.Size=UDim2.new(0,1,0,H2-10)
+        s.Position=UDim2.new(0,x,0.5,-(H2-10)/2)
+        s.BackgroundColor3=Color3.fromRGB(55,55,75); s.BorderSizePixel=0; s.ZIndex=2; s.Parent=f
+    end
+
+    local p1=math.floor(W*0.30); local p2=math.floor(W*0.58)
+    local p3=math.floor(W*0.72); local p4=math.floor(W*0.84)
+
+    local dcLbl=mkL(12,p1-14,"Denzel Comfort",_C.ACCENT); regTxt(dcLbl)
+    mkSep(p1)
+    statsWidget_nameLbl=mkL(p1+4,p2-p1-8,"incognito user",Color3.fromRGB(200,200,215))
+    mkSep(p2)
+    statsWidget_fpsLbl=mkL(p2+4,p3-p2-8,"-- FPS",Color3.fromRGB(170,170,190))
+    mkSep(p3)
+    statsWidget_msLbl=mkL(p3+4,p4-p3-8,"-- MS",Color3.fromRGB(170,170,190))
+    mkSep(p4)
+    statsWidget_timeLbl=mkL(p4+4,W-p4-22,"00:00:00",Color3.fromRGB(170,170,190))
+
+    -- Accent color dot (far right, updates with accent color)
+    local accentDot=Instance.new("Frame"); accentDot.Name="AccentDot"
+    accentDot.Size=UDim2.new(0,8,0,8); accentDot.Position=UDim2.new(1,-12,0.5,-4)
+    accentDot.BorderSizePixel=0; accentDot.ZIndex=3; accentDot.Parent=f
+    Instance.new("UICorner",accentDot).CornerRadius=UDim.new(1,0); regBG(accentDot)
+
+    -- Resize handle corner (bottom-right, 14x14)
+    local rh=Instance.new("TextButton"); rh.Size=UDim2.new(0,14,0,14)
+    rh.Position=UDim2.new(1,-14,1,-14); rh.BackgroundColor3=Color3.fromRGB(90,90,140)
+    rh.Text=""; rh.BorderSizePixel=0; rh.ZIndex=8; rh.Parent=f
+    Instance.new("UICorner",rh).CornerRadius=UDim.new(0,3)
+    local resizing=false; local resStart; local szStart
+    rh.InputBegan:Connect(function(inp)
+        if inp.UserInputType==Enum.UserInputType.MouseButton1 then
+            resizing=true; resStart=inp.Position
+            szStart=Vector2.new(UI_OPTS.StatsW,UI_OPTS.StatsH)
+        end
+    end)
+
+    -- Drag overlay (covers frame except resize corner)
+    local dh=Instance.new("TextButton"); dh.Size=UDim2.new(1,-14,1,-14)
+    dh.Position=UDim2.new(0,0,0,0); dh.BackgroundTransparency=1
+    dh.Text=""; dh.BorderSizePixel=0; dh.ZIndex=5; dh.Parent=f
+    local dragging=false; local dragStart; local fStart
+    dh.InputBegan:Connect(function(inp)
+        if inp.UserInputType==Enum.UserInputType.MouseButton1 then
+            dragging=true; dragStart=inp.Position; fStart=f.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(inp)
+        if inp.UserInputType~=Enum.UserInputType.MouseMovement then return end
+        if dragging then
+            local d=inp.Position-dragStart
+            f.Position=UDim2.new(fStart.X.Scale,fStart.X.Offset+d.X,fStart.Y.Scale,fStart.Y.Offset+d.Y)
+        end
+        if resizing then
+            local d=inp.Position-resStart
+            local newW=math.clamp(szStart.X+d.X,200,700)
+            local newH=math.clamp(szStart.Y+d.Y,22,60)
+            UI_OPTS.StatsW=newW; UI_OPTS.StatsH=newH
+            local savedPos=f.Position
+            buildStatsWidget()
+            if statsFrame then statsFrame.Position=savedPos end
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType==Enum.UserInputType.MouseButton1 then
+            dragging=false; resizing=false
+        end
+    end)
+
+    f.Visible = UI_OPTS.StatsWidget
+end
+buildStatsWidget()
+
+local function applyWatermark()
+    if not watermarkGui then
+        watermarkGui=Instance.new("ScreenGui"); watermarkGui.Name="DenzelWM"
+        watermarkGui.ResetOnSpawn=false; watermarkGui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+        watermarkGui.Parent=L:WaitForChild("PlayerGui")
+        local f=Instance.new("Frame"); f.Size=UDim2.new(0,180,0,24)
+        f.Position=UDim2.new(0,6,0,6); f.BackgroundColor3=_C.BG_MAIN
+        f.BackgroundTransparency=0.15; f.BorderSizePixel=0; f.Parent=watermarkGui
+        Instance.new("UICorner",f).CornerRadius=UDim.new(0,6)
+        local accent=Instance.new("Frame"); accent.Size=UDim2.new(0,3,0,14)
+        accent.Position=UDim2.new(0,6,0.5,-7); accent.BorderSizePixel=0; accent.Parent=f
+        Instance.new("UICorner",accent).CornerRadius=UDim.new(1,0); regBG(accent)
+        local l=Instance.new("TextLabel"); l.Size=UDim2.new(1,-18,1,0)
+        l.Position=UDim2.new(0,16,0,0); l.BackgroundTransparency=1
+        l.TextColor3=_C.TXT_PRI; l.TextSize=11; l.Font=Enum.Font.GothamBold
+        l.TextXAlignment=Enum.TextXAlignment.Left
+        l.Text="Denzel's  ·  incognito user"; l.Parent=f
+    end
+end
+
+local function applyBlur(on)
+    if on then
+        if not blurEffect then
+            blurEffect=Instance.new("BlurEffect")
+            blurEffect.Size=10; blurEffect.Parent=game:GetService("Lighting")
+        end
+    else
+        if blurEffect then blurEffect:Destroy(); blurEffect=nil end
+    end
+end
+
+local function applyDarkBG(on)
+    if on then
+        if not darkFrame then
+            local sg=Instance.new("ScreenGui"); sg.Name="DenzelDark"; sg.ResetOnSpawn=false
+            sg.ZIndexBehavior=Enum.ZIndexBehavior.Sibling; sg.Parent=L:WaitForChild("PlayerGui")
+            darkFrame=Instance.new("Frame"); darkFrame.Size=UDim2.new(1,0,1,0)
+            darkFrame.BackgroundColor3=Color3.fromRGB(0,0,0)
+            darkFrame.BackgroundTransparency=0.65; darkFrame.BorderSizePixel=0
+            darkFrame.ZIndex=1; darkFrame.Parent=sg
+        end
+    else
+        if darkFrame and darkFrame.Parent then darkFrame.Parent.Parent:Destroy(); darkFrame=nil end
+    end
+end
+
+
+-- ================================================================
+--  SHOT ARROW  — 3D world line from ball toward landing point
+--  Same style as Trajectory. Notifies who is shooting.
+-- ================================================================
+local VS_ShotArrow = { Enabled = false }
+
+-- forward declarations used across page builders
+local updateOPAimBtn  -- defined after opAimFloat is built (below UI setup)
+local _SA = {
+    folder   = Instance.new("Folder"),
+    segs     = {},      -- cylinder parts (like trajSegs)
+    tip      = nil,     -- ball marker at landing
+    lastSpd  = 0,       -- to detect shot start
+    notified = false,   -- avoid spam notif
+    lastShooter = nil,
+}
+_SA.folder.Name = "ShotArrow"; _SA.folder.Parent = workspace
+
+local function ensureShotSeg(n)
+    while #_SA.segs < n do
+        local s = Instance.new("Part")
+        s.Material = Enum.Material.Neon
+        s.Color    = Color3.fromRGB(255,210,0)
+        s.CanCollide = false; s.Anchored = true
+        s.CastShadow = false; s.Transparency = 1
+        s.Shape = Enum.PartType.Cylinder
+        s.Parent = _SA.folder
+        table.insert(_SA.segs, s)
+    end
+end
+
+local function ensureShotTip()
+    if _SA.tip and _SA.tip.Parent then return end
+    _SA.tip = Instance.new("Part")
+    _SA.tip.Shape = Enum.PartType.Ball
+    _SA.tip.Material = Enum.Material.Neon
+    _SA.tip.Color    = Color3.fromRGB(255,210,0)
+    _SA.tip.Size     = Vector3.new(1.2,1.2,1.2)
+    _SA.tip.CanCollide = false; _SA.tip.Anchored = true
+    _SA.tip.CastShadow = false; _SA.tip.Transparency = 1
+    _SA.tip.Parent = _SA.folder
+end
+
+local function hideShotArrow()
+    for _,s in ipairs(_SA.segs) do s.Transparency = 1 end
+    if _SA.tip then _SA.tip.Transparency = 1 end
+end
+
+local function updateShotArrow()
+    if not VS_ShotArrow.Enabled then hideShotArrow(); return end
+    ensureShotTip()
+
+    local ball = workspace:FindFirstChild("Football")
+    if not ball then hideShotArrow(); _SA.lastSpd=0; _SA.notified=false; return end
+
+    local vel = ball.AssemblyLinearVelocity
+    local spd = vel.Magnitude
+
+    -- Detect shot start: speed crosses threshold upward
+    if spd >= 30 and _SA.lastSpd < 30 then
+        _SA.notified = false  -- reset so notif fires once per shot
+        -- Find who just shot (last player who had ball / nearest to ball)
+        local shooter = nil
+        local bestDist = 20
+        for _, p in ipairs(Players:GetPlayers()) do
+            local ch = p.Character
+            local root = ch and ch:FindFirstChild("HumanoidRootPart")
+            if root then
+                local d = (root.Position - ball.Position).Magnitude
+                if d < bestDist then bestDist = d; shooter = p end
+            end
+        end
+        if not _SA.notified then
+            _SA.notified = true
+            local name = shooter and (shooter.DisplayName or shooter.Name) or "Someone"
+            showNotif("⚽ "..name.." is shooting!", nil)
+        end
+    end
+    _SA.lastSpd = spd
+
+    if spd < 28 then hideShotArrow(); return end
+
+    -- Simulate trajectory to landing
+    local g  = -workspace.Gravity
+    local pos = ball.Position
+    local vx,vy,vz = vel.X, vel.Y, vel.Z
+    local pts = { pos }
+    for i = 1, 50 do
+        vy = vy + g * 0.05
+        pos = Vector3.new(pos.X+vx*0.05, pos.Y+vy*0.05, pos.Z+vz*0.05)
+        table.insert(pts, pos)
+        if pos.Y <= 0.18 and i > 1 then
+            pts[#pts] = Vector3.new(pos.X, 0.18, pos.Z)
+            break
+        end
+    end
+
+    local n = #pts
+    ensureShotSeg(n - 1)
+
+    -- Color by landing zone
+    local landing = pts[n]
+    local inBox   = trajInGKBox(landing)
+    local col     = inBox and Color3.fromRGB(255,210,0) or Color3.fromRGB(255,60,60)
+
+    for i = 1, n-1 do
+        local sg  = _SA.segs[i]
+        local len = (pts[i+1] - pts[i]).Magnitude
+        if len < 0.01 then sg.Transparency = 1
+        else
+            sg.Color = col
+            sg.Size  = Vector3.new(len, 0.32, 0.32)
+            sg.CFrame = CFrame.new((pts[i]+pts[i+1])*0.5, pts[i+1])
+                      * CFrame.fromEulerAnglesXYZ(0, math.pi/2, 0)
+            sg.Transparency = 0.1 + math.clamp(i/(n-1)*1.1, 0, 1) * 0.6
+        end
+    end
+    for i = n, #_SA.segs do _SA.segs[i].Transparency = 1 end
+
+    -- Landing marker
+    _SA.tip.Color    = col
+    _SA.tip.Position = landing
+    _SA.tip.Transparency = 0.15
+end
+
+-- ================================================================
+--  VISUALS MAIN
+-- ================================================================
+local function updateVisuals()
+    if VS.BallPredEnabled then updateBallPred() else hidePred() end
+    if VS_GK.Enabled      then updateGKLanding() else hideGKMarker() end
+    if VS.TrajectoryEnabled then updateTrajectory() else hideTraj() end
+    -- AimLine always runs (checks VS.AimEnabled internally)
+    updateAimLine()
+    if VS.AimEnabledOP then updateAimLineOP() end
+    if VS.StyleEnabled then updateStyleBBs() end
+    if _VI.enabled     then updateVision() end
+    if VS_ShotArrow.Enabled then updateShotArrow() end
+end
+
+-- Pre-declare vars that must persist past the UI setup block
+local screenGui, main, uiScale, MAIN_W, MAIN_H
+local contentFrame, tabBarFrame, bottomBarFrame, quickBarFrame
+local animToggleRef, noAnimToggleRef
+local dribblePage, visualsPage, playersPage, optionsPage, infoPage
+local refreshPlayerList
+local styleBBs = {}
+local kbOverlay, kbOpen, toggleKbOverlay, kbValueLabels
+local selectTab, createTab
+local colorPickerOpen, colorPickerFrame, openColorPicker, closeColorPicker
+local userLbl, fpsLbl, msLbl, timeLbl
+local tabs, tabPages, activeTab
+
+do -- UI setup scope (frees temp locals after build)
+-- ================================================================
+--  SCREEN GUI
+-- ================================================================
+local screenGui=Instance.new("ScreenGui")
+screenGui.Name="DenzelGUI"; screenGui.ResetOnSpawn=false
+screenGui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+screenGui.DisplayOrder=999
+screenGui.Parent=L:WaitForChild("PlayerGui")
+
+local uiScale=Instance.new("UIScale"); uiScale.Scale=0; uiScale.Parent=screenGui
+
+-- ================================================================
+--  MAIN WINDOW
+-- ================================================================
+local MAIN_W=600; local MAIN_H=680
+local main=Instance.new("Frame"); main.Name="Main"
+main.Size=UDim2.new(0,MAIN_W,0,MAIN_H); main.Position=UDim2.new(0.5,-MAIN_W/2,0,8)
+main.BackgroundColor3=_C.BG_MAIN; main.BorderSizePixel=0
+main.Active=true; main.Draggable=true; main.Parent=screenGui
+Instance.new("UICorner",main).CornerRadius=UDim.new(0,10)
+
+local shadow=Instance.new("ImageLabel"); shadow.Size=UDim2.new(1,28,1,28)
+shadow.Position=UDim2.new(0,-14,0,-10); shadow.BackgroundTransparency=1
+shadow.Image="rbxassetid://6015897843"; shadow.ImageColor3=Color3.fromRGB(0,0,0)
+shadow.ImageTransparency=0.60; shadow.ScaleType=Enum.ScaleType.Slice
+shadow.SliceCenter=Rect.new(49,49,450,450); shadow.ZIndex=0; shadow.Parent=main
+
+-- ================================================================
+--  TOP BAR  (40px) — title + stats + ctrl buttons
+-- ================================================================
+local topBar=Instance.new("Frame"); topBar.Name="TopBar"
+topBar.Size=UDim2.new(1,0,0,40); topBar.Position=UDim2.new(0,0,0,0)
+topBar.BackgroundColor3=_C.BG_PANEL; topBar.BorderSizePixel=0; topBar.Parent=main
+Instance.new("UICorner",topBar).CornerRadius=UDim.new(0,10)
+local topFix=Instance.new("Frame"); topFix.Size=UDim2.new(1,0,0,12)
+topFix.Position=UDim2.new(0,0,1,-12); topFix.BackgroundColor3=_C.BG_PANEL
+topFix.BorderSizePixel=0; topFix.Parent=topBar
+
+-- Title: "Denzel's · Comfort"
+local titleHolder=Instance.new("Frame"); titleHolder.Size=UDim2.new(0,160,1,0)
+titleHolder.Position=UDim2.new(0,10,0,0); titleHolder.BackgroundTransparency=1
+titleHolder.Parent=topBar
+local thLayout=Instance.new("UIListLayout"); thLayout.FillDirection=Enum.FillDirection.Horizontal
+thLayout.VerticalAlignment=Enum.VerticalAlignment.Center
+thLayout.Padding=UDim.new(0,2); thLayout.Parent=titleHolder
+
+local titleBreadcrumb=Instance.new("TextLabel"); titleBreadcrumb.Size=UDim2.new(0,58,1,0)
+titleBreadcrumb.BackgroundTransparency=1
+titleBreadcrumb.TextColor3=_C.TXT_PRI; titleBreadcrumb.TextSize=12; titleBreadcrumb.Font=Enum.Font.GothamBold
+titleBreadcrumb.TextXAlignment=Enum.TextXAlignment.Left; titleBreadcrumb.Text="Denzel's"
+titleBreadcrumb.Parent=titleHolder
+
+local dotSep=Instance.new("TextLabel"); dotSep.Size=UDim2.new(0,6,1,0)
+dotSep.BackgroundTransparency=1; dotSep.TextColor3=_C.TXT_MUT
+dotSep.TextSize=12; dotSep.Font=Enum.Font.Gotham; dotSep.Text="·"
+dotSep.Parent=titleHolder
+
+local comfortLabel=Instance.new("TextLabel"); comfortLabel.Size=UDim2.new(0,62,1,0)
+comfortLabel.BackgroundTransparency=1
+comfortLabel.TextSize=12; comfortLabel.Font=Enum.Font.GothamBold
+comfortLabel.TextXAlignment=Enum.TextXAlignment.Left; comfortLabel.Text="Comfort"
+comfortLabel.Parent=titleHolder; regTxt(comfortLabel)
+
+-- Stable tag moved to bottom bar
+
+-- Topbar: only username chip (FPS/MS/time shown in Denzel Comfort widget)
+local userLbl=Instance.new("TextLabel"); userLbl.Size=UDim2.new(0,110,1,0)
+userLbl.Position=UDim2.new(1,-180,0,0); userLbl.BackgroundTransparency=1
+userLbl.TextColor3=_C.TXT_PRI; userLbl.TextSize=10; userLbl.Font=Enum.Font.GothamBold
+userLbl.TextXAlignment=Enum.TextXAlignment.Right
+userLbl.TextTruncate=Enum.TextTruncate.AtEnd
+userLbl.Text="incognito user"; userLbl.Parent=topBar
+
+-- Dummy labels so render loop references don't error
+local fpsLbl=Instance.new("TextLabel"); fpsLbl.Visible=false; fpsLbl.Parent=topBar
+local msLbl=Instance.new("TextLabel"); msLbl.Visible=false; msLbl.Parent=topBar
+local timeLbl=Instance.new("TextLabel"); timeLbl.Visible=false; timeLbl.Parent=topBar
+
+local function makeCtrlBtn(icon,xOff,col,cb)
+    local b=Instance.new("TextButton"); b.Size=UDim2.new(0,22,0,22)
+    b.Position=UDim2.new(1,xOff,0.5,-11); b.BackgroundColor3=col
+    b.TextColor3=Color3.fromRGB(255,255,255); b.TextSize=11; b.Font=Enum.Font.GothamBold
+    b.Text=icon; b.BorderSizePixel=0; b.Parent=topBar
+    Instance.new("UICorner",b).CornerRadius=UDim.new(1,0); b.MouseButton1Click:Connect(cb); return b
+end
+
+makeCtrlBtn("X",-30,Color3.fromRGB(200,45,45),function()
+    TweenService:Create(uiScale,TweenInfo.new(0.22,Enum.EasingStyle.Back,Enum.EasingDirection.In),{Scale=0}):Play()
+    task.wait(0.26)
+    pcall(function()
+        hideTraj(); hidePred(); clearAllAimLines(); clearAllAimLinesOP(); hideGKMarker()
+        for _,bb in pairs(styleBBs) do pcall(function() bb:Destroy() end) end
+        trajFolder:Destroy(); _AM.folder:Destroy(); _AO.folder:Destroy(); predFolder:Destroy()
+        _VI.folder:Destroy(); gkFolder:Destroy()
+    end)
+    pcall(function() applyBlur(false); applyDarkBG(false) end)
+    pcall(function() if statsGui then statsGui:Destroy() end end)
+    pcall(function() if watermarkGui then watermarkGui:Destroy() end end)
+    pcall(function() if opAimFloatGui then opAimFloatGui:Destroy() end end)
+    screenGui:Destroy(); notifGui:Destroy()
+    getgenv()._DenzelComfortCleanup = nil
+end)
+
+local minimized=false
+local contentFrame; local tabBarFrame; local bottomBarFrame
+local quickBarFrame  -- declared here, built after topBar
+local minBtn=makeCtrlBtn("–",-58,_C.BG_BTN,function()
+    minimized=not minimized
+    if tabBarFrame   then tabBarFrame.Visible=not minimized end
+    if contentFrame  then contentFrame.Visible=not minimized end
+    if bottomBarFrame then bottomBarFrame.Visible=not minimized end
+    if minimized then
+        TweenService:Create(main,TweenInfo.new(0.18),{Size=UDim2.new(0,MAIN_W,0,40)}):Play()
+        minBtn.Text="+"
+    else
+        TweenService:Create(main,TweenInfo.new(0.18),{Size=UDim2.new(0,MAIN_W,0,MAIN_H)}):Play()
+        minBtn.Text="–"
+    end
+end)
+
+local quickIcons={}
+
+-- ================================================================
+--  TAB BAR  (34px) — starts at y=40 (directly below topBar)
+-- ================================================================
+tabBarFrame=Instance.new("Frame"); tabBarFrame.Name="TabBar"
+tabBarFrame.Size=UDim2.new(1,0,0,34); tabBarFrame.Position=UDim2.new(0,0,0,40)
+tabBarFrame.BackgroundColor3=_C.BG_PANEL; tabBarFrame.BorderSizePixel=0
+tabBarFrame.Parent=main
+local tbLayout=Instance.new("UIListLayout"); tbLayout.FillDirection=Enum.FillDirection.Horizontal
+tbLayout.HorizontalAlignment=Enum.HorizontalAlignment.Left
+tbLayout.VerticalAlignment=Enum.VerticalAlignment.Center
+tbLayout.Padding=UDim.new(0,0); tbLayout.SortOrder=Enum.SortOrder.LayoutOrder
+tbLayout.Parent=tabBarFrame
+
+local tabDivider=Instance.new("Frame"); tabDivider.Size=UDim2.new(1,0,0,1)
+tabDivider.Position=UDim2.new(0,0,0,74); tabDivider.BackgroundColor3=Color3.fromRGB(30,30,40)
+tabDivider.BorderSizePixel=0; tabDivider.ZIndex=2; tabDivider.Parent=main
+
+-- ================================================================
+--  CONTENT AREA
+-- ================================================================
+contentFrame=Instance.new("Frame"); contentFrame.Name="Content"
+contentFrame.Size=UDim2.new(1,0,1,-104); contentFrame.Position=UDim2.new(0,0,0,74)
+contentFrame.BackgroundTransparency=1; contentFrame.ClipsDescendants=true; contentFrame.Parent=main
+
+-- ================================================================
+do -- bottombar scope
+--  BOTTOM BAR  (30px)
+-- ================================================================
+bottomBarFrame=Instance.new("Frame"); bottomBarFrame.Name="BottomBar"
+bottomBarFrame.Size=UDim2.new(1,0,0,30); bottomBarFrame.Position=UDim2.new(0,0,1,-30)
+bottomBarFrame.BackgroundColor3=_C.BG_PANEL; bottomBarFrame.BorderSizePixel=0; bottomBarFrame.Parent=main
+Instance.new("UICorner",bottomBarFrame).CornerRadius=UDim.new(0,10)
+local bbFix=Instance.new("Frame"); bbFix.Size=UDim2.new(1,0,0.55,0); bbFix.BackgroundColor3=_C.BG_PANEL
+bbFix.BorderSizePixel=0; bbFix.Parent=bottomBarFrame
+local bbTopLine=Instance.new("Frame"); bbTopLine.Size=UDim2.new(1,0,0,1)
+bbTopLine.BackgroundColor3=Color3.fromRGB(28,28,38); bbTopLine.BorderSizePixel=0; bbTopLine.Parent=bottomBarFrame
+
+-- Stable tag left
+local bbStableTag=Instance.new("Frame"); bbStableTag.Size=UDim2.new(0,42,0,16)
+bbStableTag.Position=UDim2.new(0,10,0.5,-8); bbStableTag.BorderSizePixel=0
+bbStableTag.BackgroundColor3=Color3.fromRGB(20,60,30); bbStableTag.Parent=bottomBarFrame
+Instance.new("UICorner",bbStableTag).CornerRadius=UDim.new(1,0)
+local bbStableLbl=Instance.new("TextLabel"); bbStableLbl.Size=UDim2.new(1,0,1,0)
+bbStableLbl.BackgroundTransparency=1; bbStableLbl.TextColor3=_C.C_GREEN
+bbStableLbl.TextSize=9; bbStableLbl.Font=Enum.Font.GothamBold; bbStableLbl.Text="stable"
+bbStableLbl.Parent=bbStableTag
+
+-- denzel.natsuki centered
+local madeByLbl=Instance.new("TextLabel"); madeByLbl.Size=UDim2.new(0,160,1,0)
+madeByLbl.Position=UDim2.new(0.5,-80,0,0); madeByLbl.BackgroundTransparency=1
+madeByLbl.TextColor3=_C.TXT_MUT; madeByLbl.TextSize=10; madeByLbl.Font=Enum.Font.Gotham
+madeByLbl.TextXAlignment=Enum.TextXAlignment.Center
+madeByLbl.Text="denzel.natsuki"; madeByLbl.Parent=bottomBarFrame
+
+local builtDate=Instance.new("TextLabel"); builtDate.Size=UDim2.new(0,80,1,0)
+builtDate.Position=UDim2.new(1,-82,0,0); builtDate.BackgroundTransparency=1
+builtDate.TextSize=10; builtDate.Font=Enum.Font.Code
+builtDate.TextXAlignment=Enum.TextXAlignment.Right
+-- Update date every day automatically
+local function getFormattedDate()
+    local months={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"}
+    local d=os.date("*t"); return months[d.month].." "..d.day.." "..d.year
+end
+builtDate.Text=getFormattedDate(); builtDate.Parent=bottomBarFrame; regTxt(builtDate)
+-- Refresh date label daily
+task.spawn(function()
+    while builtDate and builtDate.Parent do
+        builtDate.Text=getFormattedDate()
+        task.wait(60)
+    end
+end)
+
+-- ================================================================
+end -- bottombar scope
+
+--  TABS
+-- ================================================================
+local tabs={}; local tabPages={}; local activeTab=nil
+
+local tabCount=0
+local function createTab(name)
+    tabCount=tabCount+1
+    local btn=Instance.new("TextButton"); btn.LayoutOrder=tabCount
+    btn.Size=UDim2.new(0.2,0,1,0)  -- 5 tabs fill 100% of 624px
+    btn.BackgroundTransparency=1
+    btn.TextColor3=_C.TXT_MUT; btn.TextSize=11; btn.Font=Enum.Font.GothamBold
+    btn.Text=name; btn.BorderSizePixel=0; btn.Parent=tabBarFrame
+
+    local underline=Instance.new("Frame"); underline.Size=UDim2.new(1,0,0,2)
+    underline.Position=UDim2.new(0,0,1,-2); underline.BackgroundTransparency=1
+    underline.BorderSizePixel=0; underline.Parent=btn
+    regBG(underline)
+
+    local page=Instance.new("Frame"); page.Size=UDim2.new(1,0,1,0)
+    page.BackgroundTransparency=1; page.Visible=false; page.Parent=contentFrame
+
+    tabs[name]={btn=btn,underline=underline}; tabPages[name]=page
+
+    btn.MouseButton1Click:Connect(function()
+        for n,t in pairs(tabs) do
+            t.btn.TextColor3=_C.TXT_MUT
+            TweenService:Create(t.underline,TweenInfo.new(0.10),{BackgroundTransparency=1}):Play()
+            tabPages[n].Visible=false
+        end
+        btn.TextColor3=_C.TXT_PRI
+        TweenService:Create(underline,TweenInfo.new(0.10),{BackgroundTransparency=0}):Play()
+        page.Visible=true; activeTab=name
+    end)
+    return page
+end
+
+local function selectTab(name)
+    for n,t in pairs(tabs) do
+        t.btn.TextColor3=_C.TXT_MUT; t.underline.BackgroundTransparency=1; tabPages[n].Visible=false
+    end
+    if tabs[name] then
+        tabs[name].btn.TextColor3=_C.TXT_PRI; tabs[name].underline.BackgroundTransparency=0
+        tabPages[name].Visible=true; activeTab=name
+    end
+end
+
+-- ================================================================
+--  WIDGET FACTORIES
+-- ================================================================
+local _H={}
+function _H.makeScrollable(parent)
+    local sf=Instance.new("ScrollingFrame"); sf.Size=UDim2.new(1,0,1,0)
+    sf.BackgroundTransparency=1; sf.BorderSizePixel=0
+    sf.ScrollBarThickness=3; sf.ScrollBarImageColor3=Color3.fromRGB(60,60,82)
+    sf.CanvasSize=UDim2.new(0,0,0,0); sf.AutomaticCanvasSize=Enum.AutomaticSize.Y
+    sf.Parent=parent
+    local l=Instance.new("UIListLayout"); l.FillDirection=Enum.FillDirection.Vertical
+    l.Padding=UDim.new(0,5); l.Parent=sf
+    local p=Instance.new("UIPadding"); p.PaddingTop=UDim.new(0,10)
+    p.PaddingLeft=UDim.new(0,12); p.PaddingRight=UDim.new(0,12)
+    p.PaddingBottom=UDim.new(0,28); p.Parent=sf
+    return sf
+end
+
+function _H.makeSection(parent, title)
+    local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,20)
+    row.BackgroundTransparency=1; row.Parent=parent
+    local lbl=Instance.new("TextLabel"); lbl.Size=UDim2.new(1,0,1,0)
+    lbl.BackgroundTransparency=1; lbl.TextColor3=_C.TXT_MUT; lbl.TextSize=10
+    lbl.Font=Enum.Font.GothamBold; lbl.TextXAlignment=Enum.TextXAlignment.Left
+    lbl.Text=string.upper(title); lbl.Parent=row
+end
+
+function _H.makeCheckboxRow(parent, text, default, callback, showHelp)
+    local state=default or false
+    local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,30)
+    row.BackgroundTransparency=1; row.Parent=parent
+
+    local cb=Instance.new("Frame"); cb.Size=UDim2.new(0,14,0,14)
+    cb.Position=UDim2.new(0,0,0.5,-7); cb.BorderSizePixel=0; cb.Parent=row
+    Instance.new("UICorner",cb).CornerRadius=UDim.new(0,3)
+    regCB(cb, function() return state end)
+
+    local ck=Instance.new("TextLabel"); ck.Size=UDim2.new(1,0,1,0)
+    ck.BackgroundTransparency=1; ck.TextColor3=Color3.fromRGB(255,255,255)
+    ck.TextSize=10; ck.Font=Enum.Font.GothamBold
+    ck.Text=state and "✓" or ""; ck.Parent=cb
+
+    local lbl=Instance.new("TextLabel"); lbl.Size=UDim2.new(1,-30,1,0)
+    lbl.Position=UDim2.new(0,20,0,0); lbl.BackgroundTransparency=1
+    lbl.TextColor3=_C.TXT_PRI; lbl.TextSize=12; lbl.Font=Enum.Font.Gotham
+    lbl.TextXAlignment=Enum.TextXAlignment.Left; lbl.Text=text; lbl.Parent=row
+
+    if showHelp then
+        local q=Instance.new("TextButton"); q.Size=UDim2.new(0,16,0,16)
+        q.Position=UDim2.new(1,-16,0.5,-8); q.BackgroundColor3=_C.BG_BTN
+        q.TextColor3=_C.TXT_MUT; q.TextSize=9; q.Font=Enum.Font.GothamBold
+        q.Text="?"; q.BorderSizePixel=0; q.Parent=row
+        Instance.new("UICorner",q).CornerRadius=UDim.new(1,0)
+    end
+
+    local hit=Instance.new("TextButton"); hit.Size=UDim2.new(1,-20,1,0)
+    hit.BackgroundTransparency=1; hit.Text=""; hit.Parent=row
+    hit.MouseButton1Click:Connect(function()
+        state=not state
+        cb.BackgroundColor3=state and _C.ACCENT or _C.OFF_CB
+        ck.Text=state and "✓" or ""
+        callback(state)
+    end)
+
+    return {SetState=function(ns)
+        state=ns; cb.BackgroundColor3=state and _C.ACCENT or _C.OFF_CB; ck.Text=state and "✓" or ""
+    end}
+end
+
+function _H.makePillToggle(parent, text, desc, default, callback)
+    local state=default or false
+    local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,52)
+    row.BackgroundColor3=_C.BG_CARD; row.BorderSizePixel=0; row.Parent=parent
+    Instance.new("UICorner",row).CornerRadius=UDim.new(0,7)
+    local lbl=Instance.new("TextLabel"); lbl.Size=UDim2.new(1,-56,0,20)
+    lbl.Position=UDim2.new(0,12,0,7); lbl.BackgroundTransparency=1
+    lbl.TextColor3=_C.TXT_PRI; lbl.TextSize=12; lbl.Font=Enum.Font.GothamBold
+    lbl.TextXAlignment=Enum.TextXAlignment.Left; lbl.Text=text; lbl.Parent=row
+    local dsc=Instance.new("TextLabel"); dsc.Size=UDim2.new(1,-56,0,14)
+    dsc.Position=UDim2.new(0,12,0,29); dsc.BackgroundTransparency=1
+    dsc.TextColor3=_C.TXT_MUT; dsc.TextSize=10; dsc.Font=Enum.Font.Gotham
+    dsc.TextXAlignment=Enum.TextXAlignment.Left; dsc.Text=desc; dsc.Parent=row
+    local pill=Instance.new("Frame"); pill.Size=UDim2.new(0,38,0,18)
+    pill.Position=UDim2.new(1,-48,0.5,-9); pill.BorderSizePixel=0; pill.Parent=row
+    Instance.new("UICorner",pill).CornerRadius=UDim.new(1,0)
+    local knob=Instance.new("Frame"); knob.Size=UDim2.new(0,14,0,14)
+    knob.Position=state and UDim2.new(1,-16,0.5,-7) or UDim2.new(0,2,0.5,-7)
+    knob.BackgroundColor3=Color3.fromRGB(255,255,255); knob.BorderSizePixel=0; knob.Parent=pill
+    Instance.new("UICorner",knob).CornerRadius=UDim.new(1,0)
+    regPill(pill,function() return state end)
+    local hit=Instance.new("TextButton"); hit.Size=UDim2.new(1,0,1,0)
+    hit.BackgroundTransparency=1; hit.Text=""; hit.Parent=row
+    local function upd()
+        TweenService:Create(pill,TweenInfo.new(0.14),{BackgroundColor3=state and _C.ACCENT or Color3.fromRGB(42,42,56)}):Play()
+        TweenService:Create(knob,TweenInfo.new(0.14),{Position=state and UDim2.new(1,-16,0.5,-7) or UDim2.new(0,2,0.5,-7)}):Play()
+    end
+    hit.MouseButton1Click:Connect(function() state=not state; upd(); callback(state) end)
+    return {SetState=function(ns) state=ns; upd() end}
+end
+
+function _H.makeSectionCard(parent, title)
+    local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,20)
+    row.BackgroundTransparency=1; row.Parent=parent
+    local bar=Instance.new("Frame"); bar.Size=UDim2.new(0,3,0,14)
+    bar.Position=UDim2.new(0,0,0.5,-7); bar.BorderSizePixel=0; bar.Parent=row
+    Instance.new("UICorner",bar).CornerRadius=UDim.new(1,0); regBG(bar)
+    local lbl=Instance.new("TextLabel"); lbl.Size=UDim2.new(1,-10,1,0)
+    lbl.Position=UDim2.new(0,9,0,0); lbl.BackgroundTransparency=1
+    lbl.TextColor3=_C.TXT_SEC; lbl.TextSize=10; lbl.Font=Enum.Font.GothamBold
+    lbl.TextXAlignment=Enum.TextXAlignment.Left; lbl.Text=string.upper(title); lbl.Parent=row
+end
+
+function _H.makeSlider(parent, text, desc, minV, maxV, def, fmt, callback)
+    local cur=def; local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,62)
+    row.BackgroundColor3=_C.BG_CARD; row.BorderSizePixel=0; row.Parent=parent
+    Instance.new("UICorner",row).CornerRadius=UDim.new(0,7)
+    local lbl=Instance.new("TextLabel"); lbl.Size=UDim2.new(1,-60,0,18)
+    lbl.Position=UDim2.new(0,12,0,7); lbl.BackgroundTransparency=1
+    lbl.TextColor3=_C.TXT_PRI; lbl.TextSize=12; lbl.Font=Enum.Font.GothamBold
+    lbl.TextXAlignment=Enum.TextXAlignment.Left
+    lbl.Text=text; lbl.Parent=row
+    local valLbl=Instance.new("TextLabel"); valLbl.Size=UDim2.new(0,55,0,18)
+    valLbl.Position=UDim2.new(1,-60,0,7); valLbl.BackgroundTransparency=1
+    valLbl.TextColor3=_C.TXT_SEC; valLbl.TextSize=11; valLbl.Font=Enum.Font.Code
+    valLbl.TextXAlignment=Enum.TextXAlignment.Right
+    valLbl.Text=fmt and fmt(def) or tostring(def); valLbl.Parent=row
+    local dsc=Instance.new("TextLabel"); dsc.Size=UDim2.new(1,-24,0,12)
+    dsc.Position=UDim2.new(0,12,0,26); dsc.BackgroundTransparency=1
+    dsc.TextColor3=_C.TXT_MUT; dsc.TextSize=9; dsc.Font=Enum.Font.Gotham
+    dsc.TextXAlignment=Enum.TextXAlignment.Left; dsc.Text=desc; dsc.Parent=row
+    local trk=Instance.new("Frame"); trk.Size=UDim2.new(1,-24,0,5)
+    trk.Position=UDim2.new(0,12,0,46); trk.BackgroundColor3=Color3.fromRGB(36,36,50)
+    trk.BorderSizePixel=0; trk.Parent=row; Instance.new("UICorner",trk).CornerRadius=UDim.new(1,0)
+    local fill=Instance.new("Frame"); fill.Size=UDim2.new((def-minV)/(maxV-minV),0,1,0)
+    fill.BorderSizePixel=0; fill.Parent=trk; Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
+    regFill(fill)
+    local thumb=Instance.new("Frame"); thumb.Size=UDim2.new(0,11,0,11)
+    thumb.Position=UDim2.new((def-minV)/(maxV-minV),-5.5,0.5,-5.5)
+    thumb.BackgroundColor3=Color3.fromRGB(255,255,255); thumb.BorderSizePixel=0; thumb.Parent=trk
+    Instance.new("UICorner",thumb).CornerRadius=UDim.new(1,0)
+    local hit=Instance.new("TextButton"); hit.Size=UDim2.new(1,0,0,22)
+    hit.Position=UDim2.new(0,0,0.5,-11); hit.BackgroundTransparency=1; hit.Text=""; hit.Parent=trk
+    local drag=false
+    hit.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then drag=true end end)
+    UserInputService.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then drag=false end end)
+    UserInputService.InputChanged:Connect(function(i)
+        if drag and i.UserInputType==Enum.UserInputType.MouseMovement then
+            local r=math.clamp((i.Position.X-trk.AbsolutePosition.X)/trk.AbsoluteSize.X,0,1)
+            cur=math.floor(minV+r*(maxV-minV))
+            fill.Size=UDim2.new(r,0,1,0); thumb.Position=UDim2.new(r,-5.5,0.5,-5.5)
+            valLbl.Text=fmt and fmt(cur) or tostring(cur); callback(cur)
+        end
+    end)
+end
+
+function _H.makeInfoRow(parent,text,color)
+    local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,26)
+    row.BackgroundColor3=_C.BG_CARD; row.BorderSizePixel=0; row.Parent=parent
+    Instance.new("UICorner",row).CornerRadius=UDim.new(0,6)
+    local lbl=Instance.new("TextLabel"); lbl.Size=UDim2.new(1,-14,1,0)
+    lbl.Position=UDim2.new(0,10,0,0); lbl.BackgroundTransparency=1
+    lbl.TextColor3=color or _C.TXT_MUT; lbl.TextSize=11; lbl.Font=Enum.Font.Code
+    lbl.TextXAlignment=Enum.TextXAlignment.Left; lbl.Text=text; lbl.Parent=row
+end
+
+-- ================================================================
+-- ================================================================
+--  HSV COLOR PICKER  (square, correct gradients)
+-- ================================================================
+local colorPickerOpen=false; local colorPickerFrame=nil
+
+local function openColorPicker(anchorFrame)
+    if colorPickerFrame and colorPickerFrame.Parent then
+        colorPickerFrame:Destroy(); colorPickerFrame=nil; colorPickerOpen=false; return
+    end
+    colorPickerOpen=true
+
+    local cH,cS,cV=Color3.toHSV(_C.ACCENT)
+    local origColor=_C.ACCENT
+
+    -- POPUP  (330 × 280)
+    local popup=Instance.new("Frame"); popup.Name="ColorPicker"
+    popup.Size=UDim2.new(0,330,0,280); popup.ZIndex=60
+    popup.BackgroundColor3=Color3.fromRGB(17,17,22); popup.BorderSizePixel=0
+    popup.Parent=screenGui
+    Instance.new("UICorner",popup).CornerRadius=UDim.new(0,10)
+    local ps=Instance.new("ImageLabel"); ps.Size=UDim2.new(1,24,1,24)
+    ps.Position=UDim2.new(0,-12,0,-10); ps.BackgroundTransparency=1
+    ps.Image="rbxassetid://6015897843"; ps.ImageColor3=Color3.fromRGB(0,0,0)
+    ps.ImageTransparency=0.5; ps.ScaleType=Enum.ScaleType.Slice
+    ps.SliceCenter=Rect.new(49,49,450,450); ps.ZIndex=59; ps.Parent=popup
+
+    local absPos=anchorFrame.AbsolutePosition
+    local px=absPos.X-(330+8); local py=absPos.Y-40
+    popup.Position=UDim2.new(0,math.max(4,px),0,math.max(4,py))
+    colorPickerFrame=popup
+
+    -- Title + close
+    local pickerTitle=Instance.new("TextLabel"); pickerTitle.Size=UDim2.new(1,-30,0,20)
+    pickerTitle.Position=UDim2.new(0,10,0,4); pickerTitle.BackgroundTransparency=1
+    pickerTitle.TextColor3=_C.TXT_SEC; pickerTitle.TextSize=10; pickerTitle.Font=Enum.Font.GothamBold
+    pickerTitle.TextXAlignment=Enum.TextXAlignment.Left
+    pickerTitle.Text="Accent Color Picker"; pickerTitle.ZIndex=61; pickerTitle.Parent=popup
+    local closePickerBtn=Instance.new("TextButton"); closePickerBtn.Size=UDim2.new(0,16,0,16)
+    closePickerBtn.Position=UDim2.new(1,-20,0,5); closePickerBtn.BackgroundColor3=Color3.fromRGB(160,40,40)
+    closePickerBtn.TextColor3=Color3.fromRGB(255,255,255); closePickerBtn.TextSize=9
+    closePickerBtn.Font=Enum.Font.GothamBold; closePickerBtn.Text="✕"; closePickerBtn.BorderSizePixel=0
+    closePickerBtn.ZIndex=62; closePickerBtn.Parent=popup
+    Instance.new("UICorner",closePickerBtn).CornerRadius=UDim.new(1,0)
+    closePickerBtn.MouseButton1Click:Connect(function()
+        popup:Destroy(); colorPickerFrame=nil; colorPickerOpen=false
+    end)
+
+    -- ── SV SQUARE ──────────────────────────────────────────────
+    local svBase=Instance.new("Frame"); svBase.Name="SVBase"
+    svBase.Size=UDim2.new(0,190,0,190); svBase.Position=UDim2.new(0,10,0,26)
+    svBase.BackgroundColor3=Color3.fromHSV(cH,1,1)
+    svBase.BorderSizePixel=0; svBase.ZIndex=61; svBase.Parent=popup
+    Instance.new("UICorner",svBase).CornerRadius=UDim.new(0,5)
+
+    -- White → transparent (left to right) = Saturation axis
+    local satOverlay=Instance.new("Frame"); satOverlay.Size=UDim2.new(1,0,1,0)
+    satOverlay.BackgroundColor3=Color3.fromRGB(255,255,255)
+    satOverlay.BackgroundTransparency=0; satOverlay.BorderSizePixel=0
+    satOverlay.ZIndex=62; satOverlay.Parent=svBase
+    Instance.new("UICorner",satOverlay).CornerRadius=UDim.new(0,5)
+    local satGrad=Instance.new("UIGradient"); satGrad.Rotation=0
+    satGrad.Transparency=NumberSequence.new({
+        NumberSequenceKeypoint.new(0,0),   -- left = white (opaque)
+        NumberSequenceKeypoint.new(1,1)    -- right = transparent
+    }); satGrad.Parent=satOverlay
+
+    -- Transparent → black (top to bottom) = Value axis
+    local valOverlay=Instance.new("Frame"); valOverlay.Size=UDim2.new(1,0,1,0)
+    valOverlay.BackgroundColor3=Color3.fromRGB(0,0,0)
+    valOverlay.BackgroundTransparency=0; valOverlay.BorderSizePixel=0
+    valOverlay.ZIndex=63; valOverlay.Parent=svBase
+    Instance.new("UICorner",valOverlay).CornerRadius=UDim.new(0,5)
+    local valGrad=Instance.new("UIGradient"); valGrad.Rotation=90
+    valGrad.Transparency=NumberSequence.new({
+        NumberSequenceKeypoint.new(0,1),   -- top = transparent
+        NumberSequenceKeypoint.new(1,0)    -- bottom = black (opaque)
+    }); valGrad.Parent=valOverlay
+
+    -- Cursor
+    local svCursor=Instance.new("Frame"); svCursor.Size=UDim2.new(0,14,0,14)
+    svCursor.Position=UDim2.new(math.clamp(cS,0,1),-7,math.clamp(1-cV,0,1),-7)
+    svCursor.BackgroundColor3=Color3.fromRGB(255,255,255); svCursor.BorderSizePixel=0
+    svCursor.ZIndex=65; svCursor.Parent=svBase
+    Instance.new("UICorner",svCursor).CornerRadius=UDim.new(1,0)
+    local svCursorInner=Instance.new("Frame"); svCursorInner.Size=UDim2.new(0,6,0,6)
+    svCursorInner.Position=UDim2.new(0.5,-3,0.5,-3); svCursorInner.BorderSizePixel=0; svCursorInner.ZIndex=66
+    svCursorInner.BackgroundColor3=Color3.fromHSV(cH,cS,cV); svCursorInner.Parent=svCursor
+    Instance.new("UICorner",svCursorInner).CornerRadius=UDim.new(1,0)
+
+    local svHit=Instance.new("TextButton"); svHit.Size=UDim2.new(1,0,1,0)
+    svHit.BackgroundTransparency=1; svHit.Text=""; svHit.ZIndex=67; svHit.Parent=svBase
+
+    -- ── HUE STRIP ──────────────────────────────────────────────
+    local hueStrip=Instance.new("Frame"); hueStrip.Size=UDim2.new(0,14,0,190)
+    hueStrip.Position=UDim2.new(0,208,0,26); hueStrip.BorderSizePixel=0; hueStrip.ZIndex=61; hueStrip.Parent=popup
+    Instance.new("UICorner",hueStrip).CornerRadius=UDim.new(0,4)
+    local hueGrad=Instance.new("UIGradient"); hueGrad.Rotation=270
+    hueGrad.Color=ColorSequence.new({
+        ColorSequenceKeypoint.new(0,   Color3.fromHSV(0,    1,1)),
+        ColorSequenceKeypoint.new(0.17,Color3.fromHSV(0.17, 1,1)),
+        ColorSequenceKeypoint.new(0.33,Color3.fromHSV(0.33, 1,1)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromHSV(0.5,  1,1)),
+        ColorSequenceKeypoint.new(0.67,Color3.fromHSV(0.67, 1,1)),
+        ColorSequenceKeypoint.new(0.83,Color3.fromHSV(0.83, 1,1)),
+        ColorSequenceKeypoint.new(1,   Color3.fromHSV(0,    1,1)),
+    }); hueGrad.Parent=hueStrip
+    local hueCursor=Instance.new("Frame"); hueCursor.Size=UDim2.new(1,6,0,4)
+    hueCursor.Position=UDim2.new(0,-3,math.clamp(1-cH,0,1),-2)
+    hueCursor.BackgroundColor3=Color3.fromRGB(255,255,255); hueCursor.BorderSizePixel=0
+    hueCursor.ZIndex=62; hueCursor.Parent=hueStrip
+    Instance.new("UICorner",hueCursor).CornerRadius=UDim.new(1,0)
+    local hueHit=Instance.new("TextButton"); hueHit.Size=UDim2.new(1,10,1,0)
+    hueHit.Position=UDim2.new(0,-5,0,0); hueHit.BackgroundTransparency=1
+    hueHit.Text=""; hueHit.ZIndex=63; hueHit.Parent=hueStrip
+
+    -- ── PREVIEW BOXES ──────────────────────────────────────────
+    local PX=230
+    local curLabel=Instance.new("TextLabel"); curLabel.Size=UDim2.new(0,80,0,14)
+    curLabel.Position=UDim2.new(0,PX,0,26); curLabel.BackgroundTransparency=1
+    curLabel.TextColor3=_C.TXT_SEC; curLabel.TextSize=9; curLabel.Font=Enum.Font.Gotham
+    curLabel.Text="Current"; curLabel.ZIndex=61; curLabel.Parent=popup
+    local curBox=Instance.new("Frame"); curBox.Size=UDim2.new(0,80,0,52)
+    curBox.Position=UDim2.new(0,PX,0,42); curBox.BackgroundColor3=_C.ACCENT
+    curBox.BorderSizePixel=0; curBox.ZIndex=61; curBox.Parent=popup
+    Instance.new("UICorner",curBox).CornerRadius=UDim.new(0,6)
+    local origLabel=Instance.new("TextLabel"); origLabel.Size=UDim2.new(0,80,0,14)
+    origLabel.Position=UDim2.new(0,PX,0,102); origLabel.BackgroundTransparency=1
+    origLabel.TextColor3=_C.TXT_SEC; origLabel.TextSize=9; origLabel.Font=Enum.Font.Gotham
+    origLabel.Text="Original"; origLabel.ZIndex=61; origLabel.Parent=popup
+    local origBox=Instance.new("Frame"); origBox.Size=UDim2.new(0,80,0,52)
+    origBox.Position=UDim2.new(0,PX,0,118); origBox.BackgroundColor3=origColor
+    origBox.BorderSizePixel=0; origBox.ZIndex=61; origBox.Parent=popup
+    Instance.new("UICorner",origBox).CornerRadius=UDim.new(0,6)
+
+    -- ── RGB / HEX FIELDS ───────────────────────────────────────
+    local inputY=226
+    local rField,gField,bField,hexField
+
+    local function getRGB()
+        return math.floor(Color3.fromHSV(cH,cS,cV).R*255),
+               math.floor(Color3.fromHSV(cH,cS,cV).G*255),
+               math.floor(Color3.fromHSV(cH,cS,cV).B*255)
+    end
+
+    local function updatePickerVisuals()
+        local pureHue=Color3.fromHSV(cH,1,1)
+        svBase.BackgroundColor3=pureHue
+        svCursor.Position=UDim2.new(math.clamp(cS,0,1),-7,math.clamp(1-cV,0,1),-7)
+        svCursorInner.BackgroundColor3=Color3.fromHSV(cH,cS,cV)
+        hueCursor.Position=UDim2.new(0,-3,math.clamp(1-cH,0,1),-2)
+        local col=Color3.fromHSV(cH,cS,cV)
+        curBox.BackgroundColor3=col
+        local r,g,b=getRGB()
+        if rField then rField.Text=tostring(r) end
+        if gField then gField.Text=tostring(g) end
+        if bField then bField.Text=tostring(b) end
+        if hexField then hexField.Text=string.format("#%02X%02X%02X",r,g,b) end
+        setAccent(col)
+    end
+
+    local function makeField(label, xOff, w, getVal, onChange)
+        local f=Instance.new("Frame"); f.Size=UDim2.new(0,w,0,22)
+        f.Position=UDim2.new(0,xOff,0,inputY); f.BackgroundColor3=_C.BG_BTN
+        f.BorderSizePixel=0; f.ZIndex=61; f.Parent=popup
+        Instance.new("UICorner",f).CornerRadius=UDim.new(0,5)
+        local lhdr=Instance.new("TextLabel"); lhdr.Size=UDim2.new(0,18,1,0)
+        lhdr.BackgroundTransparency=1; lhdr.TextColor3=_C.TXT_MUT
+        lhdr.TextSize=9; lhdr.Font=Enum.Font.GothamBold; lhdr.Text=label; lhdr.ZIndex=62; lhdr.Parent=f
+        local tb=Instance.new("TextBox"); tb.Size=UDim2.new(1,-20,1,0)
+        tb.Position=UDim2.new(0,18,0,0); tb.BackgroundTransparency=1
+        tb.TextColor3=_C.TXT_PRI; tb.TextSize=10; tb.Font=Enum.Font.Code
+        tb.TextXAlignment=Enum.TextXAlignment.Left; tb.ClearTextOnFocus=false
+        tb.Text=getVal(); tb.ZIndex=62; tb.Parent=f
+        tb.FocusLost:Connect(function() pcall(function() onChange(tb.Text) end) end)
+        return tb
+    end
+
+    rField  =makeField("R:", 10,  58, function() return tostring(math.floor(Color3.fromHSV(cH,cS,cV).R*255)) end,
+        function(v) local n=tonumber(v); if n then local c=Color3.fromHSV(cH,cS,cV)
+            cH,cS,cV=Color3.toHSV(Color3.fromRGB(math.clamp(n,0,255),c.G*255,c.B*255)); updatePickerVisuals() end end)
+    gField  =makeField("G:", 72,  58, function() return tostring(math.floor(Color3.fromHSV(cH,cS,cV).G*255)) end,
+        function(v) local n=tonumber(v); if n then local c=Color3.fromHSV(cH,cS,cV)
+            cH,cS,cV=Color3.toHSV(Color3.fromRGB(c.R*255,math.clamp(n,0,255),c.B*255)); updatePickerVisuals() end end)
+    bField  =makeField("B:", 134, 58, function() return tostring(math.floor(Color3.fromHSV(cH,cS,cV).B*255)) end,
+        function(v) local n=tonumber(v); if n then local c=Color3.fromHSV(cH,cS,cV)
+            cH,cS,cV=Color3.toHSV(Color3.fromRGB(c.R*255,c.G*255,math.clamp(n,0,255))); updatePickerVisuals() end end)
+    hexField=makeField("#:", 196, 100, function()
+        local r,g,b=getRGB(); return string.format("%02X%02X%02X",r,g,b) end,
+        function(v) local h=(v:gsub("#",""))
+            if #h==6 then
+                local r=tonumber(h:sub(1,2),16); local g=tonumber(h:sub(3,4),16); local b=tonumber(h:sub(5,6),16)
+                if r and g and b then cH,cS,cV=Color3.toHSV(Color3.fromRGB(r,g,b)); updatePickerVisuals() end
+            end end)
+
+    -- ── DRAG ───────────────────────────────────────────────────
+    local svDrag=false; local hueDrag=false
+    local function svUpdate(mx,my)
+        cS=math.clamp((mx-svBase.AbsolutePosition.X)/svBase.AbsoluteSize.X,0,1)
+        cV=math.clamp(1-(my-svBase.AbsolutePosition.Y)/svBase.AbsoluteSize.Y,0,1)
+        updatePickerVisuals()
+    end
+    local function hueUpdate(my)
+        cH=math.clamp(1-(my-hueStrip.AbsolutePosition.Y)/hueStrip.AbsoluteSize.Y,0,1)
+        updatePickerVisuals()
+    end
+    svHit.InputBegan:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 then svDrag=true; svUpdate(i.Position.X,i.Position.Y) end end)
+    hueHit.InputBegan:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 then hueDrag=true; hueUpdate(i.Position.Y) end end)
+    UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 then svDrag=false; hueDrag=false end end)
+    UserInputService.InputChanged:Connect(function(i)
+        if i.UserInputType~=Enum.UserInputType.MouseMovement then return end
+        if svDrag then svUpdate(i.Position.X,i.Position.Y) end
+        if hueDrag then hueUpdate(i.Position.Y) end end)
+
+    updatePickerVisuals()
+end
+
+-- ================================================================
+--  BUILD PAGES
+-- ================================================================
+local dribblePage  = createTab("Dribble")
+local visualsPage  = createTab("Visuals")
+local playersPage  = createTab("Players")
+local optionsPage  = createTab("Options")
+local infoPage     = createTab("Info")
+
+local animToggleRef, noAnimToggleRef
+local refreshPlayerList
+local kbOverlay, kbOpen, toggleKbOverlay, kbValueLabels
+
+-- ─────────────────── DRIBBLE PAGE ───────────────────
+local function buildDribblePage()
+    local dribScroll=_H.makeScrollable(dribblePage)
+
+    _H.makeSectionCard(dribScroll,"Auto Dribble")
+
+    -- Info card
+    local infoBox=Instance.new("Frame"); infoBox.Size=UDim2.new(1,0,0,48)
+    infoBox.BackgroundColor3=Color3.fromRGB(16,14,26); infoBox.BorderSizePixel=0; infoBox.Parent=dribScroll
+    Instance.new("UICorner",infoBox).CornerRadius=UDim.new(0,7)
+    local infoLbl=Instance.new("TextLabel"); infoLbl.Size=UDim2.new(1,-16,1,-8)
+    infoLbl.Position=UDim2.new(0,8,0,4); infoLbl.BackgroundTransparency=1
+    infoLbl.TextColor3=_C.TXT_MUT; infoLbl.TextSize=9; infoLbl.Font=Enum.Font.Gotham
+    infoLbl.TextWrapped=true; infoLbl.TextXAlignment=Enum.TextXAlignment.Left
+    infoLbl.TextYAlignment=Enum.TextYAlignment.Top
+    infoLbl.Text="Reactive: dribbles only when enemy enters threat range. Animation always plays. Range auto-adjusts to ping."
+    infoLbl.Parent=infoBox
+
+    local animToggle=_H.makePillToggle(dribScroll,"Auto Dribble  [Anim]",
+        "Dribble + visible animation on threat detection",
+        false,function(st)
+            S.EnabledAnim=st
+            if st then S.EnabledNoAnim=false; noAnimToggleRef.SetState(false) end
+            showNotif(st and "Dribble [Anim] ON" or "Dribble [Anim] OFF",st)
+        end)
+    animToggleRef=animToggle
+
+    local noAnimToggle=_H.makePillToggle(dribScroll,"Auto Dribble  [Silent]",
+        "Dribble server-only on threat — no animation",
+        false,function(st)
+            S.EnabledNoAnim=st
+            if st then S.EnabledAnim=false; animToggleRef.SetState(false) end
+            showNotif(st and "Dribble [Silent] ON" or "Dribble [Silent] OFF",st)
+        end)
+    noAnimToggleRef=noAnimToggle
+
+    _H.makeSectionCard(dribScroll,"Calibration")
+    local cdRow=Instance.new("Frame"); cdRow.Size=UDim2.new(1,0,0,28)
+    cdRow.BackgroundTransparency=1; cdRow.Parent=dribScroll
+    local cdLbl=Instance.new("TextLabel"); cdLbl.Size=UDim2.new(1,0,1,0)
+    cdLbl.BackgroundTransparency=1; cdLbl.TextColor3=_C.TXT_SEC
+    cdLbl.TextSize=10; cdLbl.Font=Enum.Font.Code
+    cdLbl.TextXAlignment=Enum.TextXAlignment.Left
+    cdLbl.Text="  Waiting for data..."; cdLbl.Name="CDLbl"; cdLbl.Parent=cdRow
+    RunService.Heartbeat:Connect(function()
+        if not (cdLbl and cdLbl.Parent) then return end
+        local ping = GetPing()
+        local range = math.clamp(10 + ping * 40, 10, 22)
+        cdLbl.Text = string.format("  CD: %.2fs  |  Range: %.1f st  |  Ping: %dms",
+            _DS.cd, range, math.floor(ping * 1000))
+    end)
+    _H.makeSlider(dribScroll,"CD Override (ms)","0 = auto-calibrated",0,1200,0,function(v)
+        if v < 10 then _DS.calibrated=false; _DS.cdSamples={}; _DS.cd=1.0
+            showNotif("CD: auto",nil)
+        else _DS.cd=v/1000; showNotif("CD: "..v.."ms",nil) end
+    end)
+
+    _H.makeSectionCard(dribScroll,"Steal Detection")
+    _H.makePillToggle(dribScroll,"Detect Steal & Dribble Moves",
+        "Anim-name + angle detection on top of slide detection",
+        false,function(st) S.DetectMoveAnims=st
+            showNotif(st and "Steal Detection ON" or "Steal Detection OFF",st) end)
+
+    _H.makeSectionCard(dribScroll,"Detection Status")
+    local noteBox=Instance.new("Frame"); noteBox.Size=UDim2.new(1,0,0,40)
+    noteBox.BackgroundColor3=Color3.fromRGB(20,16,30); noteBox.BorderSizePixel=0; noteBox.Parent=dribScroll
+    Instance.new("UICorner",noteBox).CornerRadius=UDim.new(0,7)
+    local noteLbl=Instance.new("TextLabel"); noteLbl.Size=UDim2.new(1,-16,1,-8)
+    noteLbl.Position=UDim2.new(0,8,0,4); noteLbl.BackgroundTransparency=1
+    noteLbl.TextColor3=_C.TXT_MUT; noteLbl.TextSize=9; noteLbl.Font=Enum.Font.Gotham
+    noteLbl.TextWrapped=true; noteLbl.TextXAlignment=Enum.TextXAlignment.Left
+    noteLbl.TextYAlignment=Enum.TextYAlignment.Top
+    noteLbl.Text="Slide = instant. Anim name match = fast. Proximity angle = universal fallback."
+    noteLbl.Parent=noteBox
+
+    local SCOL={
+        ["Perfect"]        =Color3.fromRGB(40,210,80),
+        ["Good"]           =Color3.fromRGB(100,200,120),
+        ["Working on it"]  =Color3.fromRGB(255,190,30),
+        ["Partial"]        =Color3.fromRGB(220,150,30),
+        ["Weak"]           =Color3.fromRGB(200,60,60),
+    }
+    local SS={
+        {"NEL",          "Perfect",       "Drive Steal"},
+        {"NEL Reo Camo", "Good",          "Step & Poke"},
+        {"Rin",          "Perfect",       "Mirror Steal"},
+        {"Cobra",        "Perfect",       "Pressure Slide"},
+        {"Don Lorenzo",  "Good",          "Intercept Dash"},
+        {"Kurona",       "Perfect",       "Shadow Tackle"},
+        {"Kunigami",     "Perfect",       "Power Slide"},
+        {"Sae",          "Weak",          "Reverse Poke"},
+        {"Bachira",      "Good",          "Dribble Counter"},
+        {"Karasu",       "Weak",          "Crow Dive"},
+        {"Isagi",        "Good",          "Spatial Intercept"},
+        {"Nagi",         "Working on it", "Lazy Swipe"},
+        {"Shidou",       "Perfect",       "Chaos Tackle"},
+        {"Kaiser",       "Good",          "Kaiser Intercept"},
+        {"Chigiri",      "Good",          "Sprint Steal"},
+        {"Aryu",         "Partial",       "Lunge Poke"},
+    }
+    for _,e in ipairs(SS) do
+        local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,32)
+        row.BackgroundColor3=_C.BG_CARD; row.BorderSizePixel=0; row.Parent=dribScroll
+        Instance.new("UICorner",row).CornerRadius=UDim.new(0,7)
+        local nl=Instance.new("TextLabel"); nl.Size=UDim2.new(0,108,1,0); nl.Position=UDim2.new(0,12,0,0)
+        nl.BackgroundTransparency=1; nl.TextColor3=_C.TXT_PRI; nl.TextSize=11; nl.Font=Enum.Font.GothamBold
+        nl.TextXAlignment=Enum.TextXAlignment.Left; nl.Text=e[1]; nl.Parent=row
+        local ml=Instance.new("TextLabel"); ml.Size=UDim2.new(1,-225,1,0); ml.Position=UDim2.new(0,124,0,0)
+        ml.BackgroundTransparency=1; ml.TextColor3=_C.TXT_MUT; ml.TextSize=9; ml.Font=Enum.Font.Gotham
+        ml.TextXAlignment=Enum.TextXAlignment.Left; ml.Text=e[3]; ml.Parent=row
+        local badge=Instance.new("Frame"); badge.Size=UDim2.new(0,88,0,20); badge.Position=UDim2.new(1,-94,0.5,-10)
+        badge.BackgroundColor3=SCOL[e[2]] or Color3.fromRGB(70,70,90)
+        badge.BackgroundTransparency=0.15; badge.BorderSizePixel=0; badge.Parent=row
+        Instance.new("UICorner",badge).CornerRadius=UDim.new(0,5)
+        local bl=Instance.new("TextLabel"); bl.Size=UDim2.new(1,0,1,0); bl.BackgroundTransparency=1
+        bl.TextColor3=Color3.fromRGB(255,255,255); bl.TextSize=9; bl.Font=Enum.Font.GothamBold
+        bl.Text=e[2]; bl.Parent=badge
+    end
+end
+
+local function buildVisualsPage()
+    local visScroll=_H.makeScrollable(visualsPage)
+
+    _H.makeSectionCard(visScroll,"Ball")
+    _H.makePillToggle(visScroll,"Trajectory",
+        "Simulated arc showing ball flight path",
+        false,function(st) VS.TrajectoryEnabled=st; if not st then pcall(hideTraj) end
+            showNotif(st and "Trajectory ON" or "Trajectory OFF",st) end)
+    _H.makePillToggle(visScroll,"Ball Prediction",
+        "Marker at exact landing position",
+        false,function(st) VS.BallPredEnabled=st; if not st then pcall(hidePred) end
+            showNotif(st and "Ball Prediction ON" or "Ball Prediction OFF",st) end)
+    _H.makePillToggle(visScroll,"Show Distance Label",
+        "Distance label above the prediction marker",
+        true,function(st) VS.BallPredShowDist=st end)
+
+    _H.makeSectionCard(visScroll,"GK Mode")
+    _H.makePillToggle(visScroll,"GK Landing Dot",
+        "Blue dot on ground where shot will land — for goalkeepers",
+        false,function(st)
+            VS_GK.Enabled=st
+            if not st then hideGKMarker() end
+            pcall(refreshAllPills)
+            showNotif(st and "GK Dot ON" or "GK Dot OFF",st)
+        end)
+    _H.makeInfoRow(visScroll,"Works with Trajectory enabled — shows landing independently",_C.TXT_MUT)
+
+    _H.makeSectionCard(visScroll,"Aim")
+    _H.makeInfoRow(visScroll,"Press J to toggle floating OP Aim window",_C.TXT_MUT)
+    _H.makePillToggle(visScroll,"OP Aim Line",
+        "Shows aim direction for ball holder",
+        false,function(st)
+            VS.AimEnabledOP=st
+            if not st then pcall(clearAllAimLinesOP) end
+            updateOPAimBtn(); pcall(refreshAllPills)
+            showNotif(st and "OP Aim ON" or "OP Aim OFF",st)
+        end)
+    _H.makeSlider(visScroll,"Aim Line Length","Studs: 20 → 200",20,200,80,nil,
+        function(v) VS.AimLineLenOP=v end)
+
+    _H.makeSectionCard(visScroll,"Shot")
+    _H.makePillToggle(visScroll,"Shot Arrow",
+        "3D arc from ball to landing point when shot detected",
+        false,function(st)
+            VS_ShotArrow.Enabled=st
+            if not st then hideShotArrow() end
+            showNotif(st and "Shot Arrow ON" or "Shot Arrow OFF",st)
+        end)
+    _H.makePillToggle(visScroll,"Vision",
+        "Yellow = on target  ·  Red = off target",
+        false,function(st)
+            _VI.enabled=st
+            if not st then _VI.ball.Transparency=1; _VI.bb.Enabled=false; _VI.smooth=nil end
+            showNotif(st and "Vision ON" or "Vision OFF",st)
+        end)
+
+    _H.makeSectionCard(visScroll,"Players")
+    _H.makePillToggle(visScroll,"Style Viewer",
+        "Shows each player's dribble style above their head",
+        false,function(st) VS.StyleEnabled=st
+            if not st then for _,bb in pairs(styleBBs) do if bb then bb.Enabled=false end end end
+            showNotif(st and "Style Viewer ON" or "Style Viewer OFF",st) end)
+end
+
+-- ─────────────────── PLAYERS PAGE ───────────────────
+local function buildPlayersPage()
+    local plScroll=_H.makeScrollable(playersPage)
+    _H.makeSectionCard(plScroll,"Player List")
+    _H.makeInfoRow(plScroll,"Live player list — updates every frame",_C.TXT_MUT)
+
+    local playerListCards={}
+    refreshPlayerList=function()
+        for _,c in pairs(playerListCards) do if c and c.Parent then c:Destroy() end end
+        playerListCards={}
+        for _,p in ipairs(Players:GetPlayers()) do
+            local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,32)
+            row.BackgroundColor3=p==L and Color3.fromRGB(22,30,22) or _C.BG_CARD
+            row.BorderSizePixel=0; row.Parent=plScroll
+            Instance.new("UICorner",row).CornerRadius=UDim.new(0,6)
+            local dot=Instance.new("Frame"); dot.Size=UDim2.new(0,8,0,8)
+            dot.Position=UDim2.new(0,10,0.5,-4)
+            dot.BackgroundColor3=p.TeamColor and p.TeamColor.Color or Color3.fromRGB(80,80,90)
+            dot.BorderSizePixel=0; dot.Parent=row
+            Instance.new("UICorner",dot).CornerRadius=UDim.new(1,0)
+            local nl=Instance.new("TextLabel"); nl.Size=UDim2.new(1,-120,1,0); nl.Position=UDim2.new(0,24,0,0)
+            nl.BackgroundTransparency=1; nl.TextColor3=p==L and _C.C_GREEN or _C.TXT_PRI
+            nl.TextSize=11; nl.Font=p==L and Enum.Font.GothamBold or Enum.Font.Gotham
+            nl.TextXAlignment=Enum.TextXAlignment.Left
+            nl.Text=p.DisplayName..(p==L and "  (you)" or ""); nl.Parent=row
+            local sty=getPlayerStyle(p)
+            if sty then
+                local sl=Instance.new("TextLabel"); sl.Size=UDim2.new(0,100,1,0)
+                sl.Position=UDim2.new(1,-106,0,0); sl.BackgroundTransparency=1
+                sl.TextColor3=_C.TXT_MUT; sl.TextSize=9; sl.Font=Enum.Font.Code
+                sl.TextXAlignment=Enum.TextXAlignment.Right; sl.Text=tostring(sty); sl.Parent=row
+            end
+            table.insert(playerListCards,row)
+        end
+    end
+end
+
+-- ─────────────────── OPTIONS PAGE ───────────────────
+local function buildOptionsPage()
+    local optLeft=Instance.new("Frame"); optLeft.Size=UDim2.new(0.5,0,1,0)
+    optLeft.BackgroundTransparency=1; optLeft.Parent=optionsPage
+    local optRight=Instance.new("Frame"); optRight.Size=UDim2.new(0.5,-1,1,0)
+    optRight.Position=UDim2.new(0.5,1,0,0); optRight.BackgroundTransparency=1; optRight.Parent=optionsPage
+
+    local optDiv=Instance.new("Frame"); optDiv.Size=UDim2.new(0,1,1,0)
+    optDiv.Position=UDim2.new(0.5,0,0,0); optDiv.BackgroundColor3=Color3.fromRGB(28,28,40)
+    optDiv.BorderSizePixel=0; optDiv.Parent=optionsPage
+
+    local leftScroll=_H.makeScrollable(optLeft)
+    local rightScroll=_H.makeScrollable(optRight)
+
+    _H.makeSection(leftScroll,"General")
+    _H.makeCheckboxRow(leftScroll,"Streamproof",false,function(st) VS.StreamProof=st end, true)
+
+    _H.makeSection(leftScroll,"UI Elements")
+    _H.makeCheckboxRow(leftScroll,"Keybind List",true,function(st) UI_OPTS.KeybindList=st end, true)
+    _H.makeCheckboxRow(leftScroll,"Notification Sound",true,function(st) UI_OPTS.NotifSound=st end, true)
+    _H.makeCheckboxRow(leftScroll,"Stats Widget",true,function(st)
+        UI_OPTS.StatsWidget=st
+        if statsFrame then statsFrame.Visible=st end
+        showNotif(st and "Stats Widget ON" or "Stats Widget OFF",st)
+    end, true)
+    -- Stats widget size sliders
+    _H.makeSlider(leftScroll,"Stats Width","200 → 700 px",200,700,UI_OPTS.StatsW,function(v)
+        UI_OPTS.StatsW=v
+        local sp=statsFrame and statsFrame.Position
+        buildStatsWidget()
+        if statsFrame and sp then statsFrame.Position=sp end
+    end)
+    _H.makeSlider(leftScroll,"Stats Height","22 → 60 px",22,60,UI_OPTS.StatsH,function(v)
+        UI_OPTS.StatsH=v
+        local sp=statsFrame and statsFrame.Position
+        buildStatsWidget()
+        if statsFrame and sp then statsFrame.Position=sp end
+    end)
+
+    -- Sound ID input
+    local sndRow=Instance.new("Frame"); sndRow.Size=UDim2.new(1,0,0,32)
+    sndRow.BackgroundTransparency=1; sndRow.Parent=leftScroll
+    local sndLbl=Instance.new("TextLabel"); sndLbl.Size=UDim2.new(0.52,0,1,0)
+    sndLbl.BackgroundTransparency=1; sndLbl.TextColor3=_C.TXT_SEC
+    sndLbl.TextSize=10; sndLbl.Font=Enum.Font.Gotham
+    sndLbl.TextXAlignment=Enum.TextXAlignment.Left; sndLbl.Text="  Sound ID:"; sndLbl.Parent=sndRow
+    local sndBox=Instance.new("TextBox"); sndBox.Size=UDim2.new(0.46,-4,0,22)
+    sndBox.Position=UDim2.new(0.54,0,0.5,-11)
+    sndBox.BackgroundColor3=_C.BG_BTN; sndBox.BorderSizePixel=0
+    sndBox.TextColor3=_C.TXT_PRI; sndBox.TextSize=10; sndBox.Font=Enum.Font.Code
+    sndBox.PlaceholderText="129797567433050"; sndBox.Text=tostring(UI_OPTS.NotifSoundId)
+    sndBox.ClearTextOnFocus=true; sndBox.Parent=sndRow
+    Instance.new("UICorner",sndBox).CornerRadius=UDim.new(0,5)
+    sndBox.FocusLost:Connect(function()
+        local n=tonumber(sndBox.Text)
+        if n then UI_OPTS.NotifSoundId=n; showNotif("Sound updated!",true)
+        else sndBox.Text=tostring(UI_OPTS.NotifSoundId) end
+    end)
+    _H.makeCheckboxRow(leftScroll,"Anonymous",false,function(st)
+        UI_OPTS.Anonymous=st
+        local shown = st and "incognito user" or L.Name
+        if userLbl then userLbl.Text=shown end
+        if statsWidget_nameLbl then statsWidget_nameLbl.Text=shown end
+        showNotif(st and "Anonymous ON" or "Anonymous OFF", st)
+    end, true)
+    _H.makeCheckboxRow(leftScroll,"Remove Labels",false,function(st)
+        UI_OPTS.RemoveLabels=st
+        showNotif(st and "Labels hidden" or "Labels shown", st)
+    end, true)
+
+    _H.makeSection(rightScroll,"Theme")
+
+    local mkRow=Instance.new("Frame"); mkRow.Size=UDim2.new(1,0,0,30)
+    mkRow.BackgroundTransparency=1; mkRow.Parent=rightScroll
+    local mkLbl=Instance.new("TextLabel"); mkLbl.Size=UDim2.new(0.5,0,1,0)
+    mkLbl.BackgroundTransparency=1; mkLbl.TextColor3=_C.TXT_PRI; mkLbl.TextSize=12; mkLbl.Font=Enum.Font.Gotham
+    mkLbl.TextXAlignment=Enum.TextXAlignment.Left; mkLbl.Text="Menu Key"; mkLbl.Parent=mkRow
+    local mkBtn=Instance.new("TextButton"); mkBtn.Size=UDim2.new(0.5,-4,0,24)
+    mkBtn.Position=UDim2.new(0.5,4,0.5,-12); mkBtn.BackgroundColor3=_C.BG_BTN
+    mkBtn.TextSize=10; mkBtn.Font=Enum.Font.Code
+    mkBtn.Text=tostring(KB.ToggleMenu):gsub("Enum.KeyCode.",""); mkBtn.BorderSizePixel=0; mkBtn.Parent=mkRow
+    Instance.new("UICorner",mkBtn).CornerRadius=UDim.new(0,6); regTxt(mkBtn)
+    local mkListening=false
+    mkBtn.MouseButton1Click:Connect(function()
+        if mkListening then return end; mkListening=true; mkBtn.Text="[ press key ]"
+        mkBtn.TextColor3=Color3.fromRGB(255,80,80)
+        local conn; conn=UserInputService.InputBegan:Connect(function(inp,gp)
+            if gp then return end
+            if inp.UserInputType~=Enum.UserInputType.Keyboard then return end
+            conn:Disconnect(); KB.ToggleMenu=inp.KeyCode
+            mkBtn.Text=tostring(inp.KeyCode):gsub("Enum.KeyCode.","")
+            mkBtn.TextColor3=_C.ACCENT; mkListening=false
+        end)
+    end)
+
+    local acRow=Instance.new("Frame"); acRow.Size=UDim2.new(1,0,0,30)
+    acRow.BackgroundTransparency=1; acRow.Parent=rightScroll
+    local acLbl=Instance.new("TextLabel"); acLbl.Size=UDim2.new(0.5,0,1,0)
+    acLbl.BackgroundTransparency=1; acLbl.TextColor3=_C.TXT_PRI; acLbl.TextSize=12; acLbl.Font=Enum.Font.Gotham
+    acLbl.TextXAlignment=Enum.TextXAlignment.Left; acLbl.Text="Accent Color"; acLbl.Parent=acRow
+    local acPreview=Instance.new("TextButton"); acPreview.Size=UDim2.new(0,28,0,28)
+    acPreview.Position=UDim2.new(1,-30,0.5,-14); acPreview.BackgroundColor3=_C.ACCENT
+    acPreview.Text=""; acPreview.BorderSizePixel=0; acPreview.Parent=acRow
+    Instance.new("UICorner",acPreview).CornerRadius=UDim.new(0,6)
+    regBG(acPreview)
+    acPreview.MouseButton1Click:Connect(function() openColorPicker(acPreview) end)
+
+    _H.makeSection(rightScroll,"Session")
+
+    local sessUser=Instance.new("Frame"); sessUser.Size=UDim2.new(1,0,0,44)
+    sessUser.BackgroundColor3=_C.BG_CARD; sessUser.BorderSizePixel=0; sessUser.Parent=rightScroll
+    Instance.new("UICorner",sessUser).CornerRadius=UDim.new(0,7)
+    local unLbl=Instance.new("TextLabel"); unLbl.Size=UDim2.new(1,0,0.5,0)
+    unLbl.BackgroundTransparency=1; unLbl.TextColor3=_C.TXT_PRI
+    unLbl.TextSize=13; unLbl.Font=Enum.Font.GothamBold; unLbl.Text="incognito user"; unLbl.Parent=sessUser
+    local stLbl2=Instance.new("TextLabel"); stLbl2.Size=UDim2.new(1,0,0.5,0)
+    stLbl2.Position=UDim2.new(0,0,0.5,0); stLbl2.BackgroundTransparency=1
+    stLbl2.TextSize=10; stLbl2.Font=Enum.Font.Gotham; stLbl2.Text="Stable"; stLbl2.Parent=sessUser
+    regTxt(stLbl2)
+
+    local function makeIDRow(label, value)
+        local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,24)
+        row.BackgroundTransparency=1; row.Parent=rightScroll
+        local ll=Instance.new("TextLabel"); ll.Size=UDim2.new(0.45,0,1,0)
+        ll.BackgroundTransparency=1; ll.TextColor3=_C.TXT_MUT; ll.TextSize=10; ll.Font=Enum.Font.Gotham
+        ll.TextXAlignment=Enum.TextXAlignment.Left; ll.Text=label; ll.Parent=row
+        local vl=Instance.new("TextLabel"); vl.Size=UDim2.new(0.55,0,1,0)
+        vl.Position=UDim2.new(0.45,0,0,0); vl.BackgroundTransparency=1
+        vl.TextSize=10; vl.Font=Enum.Font.Code
+        vl.TextXAlignment=Enum.TextXAlignment.Right; vl.Text=tostring(value); vl.Parent=row
+        regTxt(vl)
+    end
+    makeIDRow("Game ID", game.GameId)
+    makeIDRow("Place ID", game.PlaceId)
+
+    local rejoinRow=Instance.new("Frame"); rejoinRow.Size=UDim2.new(1,0,0,32)
+    rejoinRow.BackgroundTransparency=1; rejoinRow.Parent=rightScroll
+    local rejoinBtn=Instance.new("TextButton"); rejoinBtn.Size=UDim2.new(0.5,-3,0,28)
+    rejoinBtn.BackgroundColor3=_C.BG_BTN; rejoinBtn.TextColor3=_C.TXT_PRI
+    rejoinBtn.TextSize=11; rejoinBtn.Font=Enum.Font.GothamBold; rejoinBtn.Text="Rejoin"
+    rejoinBtn.BorderSizePixel=0; rejoinBtn.Parent=rejoinRow
+    Instance.new("UICorner",rejoinBtn).CornerRadius=UDim.new(0,6)
+    rejoinBtn.MouseButton1Click:Connect(function()
+        pcall(function() TeleportService:Teleport(game.PlaceId, L) end)
+    end)
+    local srvBtn=Instance.new("TextButton"); srvBtn.Size=UDim2.new(0.5,-3,0,28)
+    srvBtn.Position=UDim2.new(0.5,3,0,0); srvBtn.BackgroundColor3=_C.BG_BTN; srvBtn.TextColor3=_C.TXT_PRI
+    srvBtn.TextSize=11; srvBtn.Font=Enum.Font.GothamBold; srvBtn.Text="Server Hop"
+    srvBtn.BorderSizePixel=0; srvBtn.Parent=rejoinRow
+    Instance.new("UICorner",srvBtn).CornerRadius=UDim.new(0,6)
+    srvBtn.MouseButton1Click:Connect(function()
+        pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, L) end)
+    end)
+
+    local rescanRow=Instance.new("Frame"); rescanRow.Size=UDim2.new(1,0,0,32)
+    rescanRow.BackgroundTransparency=1; rescanRow.Parent=rightScroll
+    local rescanBtn=Instance.new("TextButton"); rescanBtn.Size=UDim2.new(1,0,0,28)
+    rescanBtn.BackgroundColor3=_C.BG_BTN; rescanBtn.TextColor3=_C.TXT_PRI
+    rescanBtn.TextSize=11; rescanBtn.Font=Enum.Font.GothamBold; rescanBtn.Text="Rescan"
+    rescanBtn.BorderSizePixel=0; rescanBtn.Parent=rescanRow
+    Instance.new("UICorner",rescanBtn).CornerRadius=UDim.new(0,6)
+    rescanBtn.MouseButton1Click:Connect(function()
+        pcall(InitChar); showNotif("Rescan complete",nil)
+    end)
+
+    local ejectRow=Instance.new("Frame"); ejectRow.Size=UDim2.new(1,0,0,32)
+    ejectRow.BackgroundTransparency=1; ejectRow.Parent=rightScroll
+    local ejectBtn=Instance.new("TextButton"); ejectBtn.Size=UDim2.new(1,0,0,28)
+    ejectBtn.BackgroundColor3=Color3.fromRGB(80,14,14); ejectBtn.TextColor3=Color3.fromRGB(255,90,90)
+    ejectBtn.TextSize=11; ejectBtn.Font=Enum.Font.GothamBold; ejectBtn.Text="Eject"
+    ejectBtn.BorderSizePixel=0; ejectBtn.Parent=ejectRow
+    Instance.new("UICorner",ejectBtn).CornerRadius=UDim.new(0,6)
+    ejectBtn.MouseButton1Click:Connect(function()
+        TweenService:Create(uiScale,TweenInfo.new(0.22,Enum.EasingStyle.Back,Enum.EasingDirection.In),{Scale=0}):Play()
+        task.wait(0.26)
+        pcall(function()
+            hideTraj(); hidePred(); clearAllAimLines(); clearAllAimLinesOP(); hideGKMarker()
+            for _,bb in pairs(styleBBs) do pcall(function() bb:Destroy() end) end
+            trajFolder:Destroy(); _AM.folder:Destroy(); _AO.folder:Destroy(); predFolder:Destroy()
+            _VI.folder:Destroy(); gkFolder:Destroy()
+        end)
+        pcall(function() applyBlur(false); applyDarkBG(false) end)
+        pcall(function() if statsGui     then statsGui:Destroy()         end end)
+        pcall(function() if watermarkGui then watermarkGui:Destroy()     end end)
+        pcall(function() if opAimFloatGui then opAimFloatGui:Destroy()   end end)
+        screenGui:Destroy(); notifGui:Destroy()
+        getgenv()._DenzelComfortCleanup = nil
+    end)
+end
+
+-- ─────────────────── INFO PAGE ───────────────────
+local function buildInfoPage()
+    local infoScroll=_H.makeScrollable(infoPage)
+    _H.makeSectionCard(infoScroll,"About")
+    _H.makeInfoRow(infoScroll,"Denzel's Comfort script  //  v9.3",_C.TXT_PRI)
+    _H.makeInfoRow(infoScroll,"discord: denzel.natsuki",_C.ACCENT)
+    _H.makeInfoRow(infoScroll,"built: Mar 2026",_C.TXT_MUT)
+
+    _H.makeSectionCard(infoScroll,"⚠  Aim Line — Important")
+    -- Multi-line warning using a wrapping TextLabel
+    local warnBox=Instance.new("Frame"); warnBox.Size=UDim2.new(1,0,0,72)
+    warnBox.BackgroundColor3=Color3.fromRGB(40,25,10); warnBox.BorderSizePixel=0; warnBox.Parent=infoScroll
+    Instance.new("UICorner",warnBox).CornerRadius=UDim.new(0,6)
+    local warnLbl=Instance.new("TextLabel"); warnLbl.Size=UDim2.new(1,-16,1,-8)
+    warnLbl.Position=UDim2.new(0,8,0,4); warnLbl.BackgroundTransparency=1
+    warnLbl.TextColor3=Color3.fromRGB(255,180,60); warnLbl.TextSize=9; warnLbl.Font=Enum.Font.Gotham
+    warnLbl.TextWrapped=true; warnLbl.TextXAlignment=Enum.TextXAlignment.Left
+    warnLbl.TextYAlignment=Enum.TextYAlignment.Top
+    warnLbl.Text="the feature aim line cant predict the camera movement of a user/opponent because its kinda impossible create a script with that type of fuction, this works only for the user camera for the orthers its only humanoid root part (chest)"
+    warnLbl.Parent=warnBox
+
+    _H.makeSectionCard(infoScroll,"Changelog v9.3")
+    _H.makeInfoRow(infoScroll,"[NEW] Draggable stats widget (like watermark, free drag)")
+    _H.makeInfoRow(infoScroll,"[NEW] Draggable floating OP Aim window  (J key toggle)")
+    _H.makeInfoRow(infoScroll,"[NEW] J keybind — opens/closes OP Aim float window")
+    _H.makeInfoRow(infoScroll,"[NEW] Auto Dribble Range slider 0-50 (ping-adaptive)")
+    _H.makeInfoRow(infoScroll,"[NEW] Ping latency prediction for auto-dribble precision")
+    _H.makeInfoRow(infoScroll,"[NEW] Quick bar moved above window — horizontal layout")
+    _H.makeInfoRow(infoScroll,"[NEW] Quick bar ↔ main menu toggle full sync")
+    _H.makeInfoRow(infoScroll,"[NEW] Startup sound: rbxassetid://6958727243")
+    _H.makeInfoRow(infoScroll,"[NEW] Notif default sound: 129797567433050")
+    _H.makeInfoRow(infoScroll,"[NEW] GK Landing Dot — yellow ball on grass for GK players")
+    _H.makeInfoRow(infoScroll,"[RMV] Camera-persistent tag removed from OP Aim")
+    _H.makeInfoRow(infoScroll,"[FIX] Stats chip gap vs X/– buttons")
+    _H.makeInfoRow(infoScroll,"[FIX] incognito user label everywhere")
+    _H.makeInfoRow(infoScroll,"[FIX] Script DisplayOrder=999 — always on top")
+
+    _H.makeSectionCard(infoScroll,"Changelog v9.2 (previous)")
+    _H.makeInfoRow(infoScroll,"[BASE] Full Matcha Comfort style UI")
+    _H.makeInfoRow(infoScroll,"[BASE] HSV color picker, two-column Options")
+    _H.makeInfoRow(infoScroll,"[BASE] Rejoin, Server Hop, Rescan, Eject buttons")
+    _H.makeInfoRow(infoScroll,"[FIX] Accent registry — ALL elements update instantly")
+end
+
+-- ================================================================
+--  KEYBIND OVERLAY
+-- ================================================================
+local function buildKbOverlay()
+    kbOverlay=Instance.new("Frame"); kbOverlay.Name="KBList"
+    kbOverlay.Size=UDim2.new(0,175,0,0); kbOverlay.Position=UDim2.new(1,-10,0.5,0)
+    kbOverlay.AnchorPoint=Vector2.new(1,0.5); kbOverlay.BackgroundColor3=_C.BG_PANEL
+    kbOverlay.BorderSizePixel=0; kbOverlay.AutomaticSize=Enum.AutomaticSize.Y
+    kbOverlay.Visible=false; kbOverlay.Parent=screenGui
+    Instance.new("UICorner",kbOverlay).CornerRadius=UDim.new(0,9)
+    local kbL=Instance.new("UIListLayout"); kbL.FillDirection=Enum.FillDirection.Vertical
+    kbL.Padding=UDim.new(0,2); kbL.Parent=kbOverlay
+    local kbP=Instance.new("UIPadding"); kbP.PaddingTop=UDim.new(0,8); kbP.PaddingBottom=UDim.new(0,8)
+    kbP.PaddingLeft=UDim.new(0,10); kbP.PaddingRight=UDim.new(0,10); kbP.Parent=kbOverlay
+    local kbHdr=Instance.new("TextLabel"); kbHdr.Size=UDim2.new(1,0,0,20)
+    kbHdr.BackgroundTransparency=1; kbHdr.TextSize=10; kbHdr.Font=Enum.Font.GothamBold
+    kbHdr.Text="KEYBIND LIST"; kbHdr.Parent=kbOverlay; regTxt(kbHdr)
+
+    local KB_ENTRIES={
+        {"Toggle Menu",   function() return KB.ToggleMenu end},
+        {"Toggle Dribble",function() return KB.ToggleDribble end},
+        {"Keybind List",  function() return KB.ToggleKeybind end},
+    }
+    kbValueLabels={}
+    for _,e in ipairs(KB_ENTRIES) do
+        local row=Instance.new("Frame"); row.Size=UDim2.new(1,0,0,18)
+        row.BackgroundTransparency=1; row.Parent=kbOverlay
+        local n=Instance.new("TextLabel"); n.Size=UDim2.new(0.6,0,1,0); n.BackgroundTransparency=1
+        n.TextColor3=_C.TXT_SEC; n.TextSize=9; n.Font=Enum.Font.Gotham
+        n.TextXAlignment=Enum.TextXAlignment.Left; n.Text=e[1]; n.Parent=row
+        local k=Instance.new("TextLabel"); k.Size=UDim2.new(0.4,0,1,0); k.Position=UDim2.new(0.6,0,0,0)
+        k.BackgroundTransparency=1; k.TextColor3=_C.TXT_PRI; k.TextSize=9; k.Font=Enum.Font.Code
+        k.TextXAlignment=Enum.TextXAlignment.Right
+        k.Text=tostring(e[2]()):gsub("Enum.KeyCode.",""); k.Parent=row
+        table.insert(kbValueLabels,{lbl=k,get=e[2]})
+    end
+
+    kbOpen=false
+    toggleKbOverlay=function()
+        kbOpen=not kbOpen
+        for _,e in ipairs(kbValueLabels) do e.lbl.Text=tostring(e.get()):gsub("Enum.KeyCode.","") end
+        kbOverlay.Visible=kbOpen
+        if kbOpen then
+            kbOverlay.Position=UDim2.new(1,12,0.5,0)
+            TweenService:Create(kbOverlay,TweenInfo.new(0.2,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{
+                Position=UDim2.new(1,-10,0.5,0)
+            }):Play()
+        end
+    end
+end
+
+do
+    -- Page builders scoped so locals free after build
+    buildDribblePage()
+    buildVisualsPage()
+    buildPlayersPage()
+    buildOptionsPage()
+    buildInfoPage()
+    buildKbOverlay()
+end
+
+selectTab("Dribble")
+applyWatermark()
+end -- UI setup scope
+
+
+-- ================================================================
+--  INPUT
+-- ================================================================
+local function showGUI()
+    GUI_OPEN=true; main.Visible=true
+    TweenService:Create(uiScale,TweenInfo.new(0.28,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{Scale=1}):Play()
+end
+local function hideGUI()
+    GUI_OPEN=false
+    TweenService:Create(uiScale,TweenInfo.new(0.20,Enum.EasingStyle.Back,Enum.EasingDirection.In),{Scale=0}):Play()
+    task.delay(0.24,function() if not GUI_OPEN then main.Visible=false end end)
+end
+
+-- ================================================================
+--  FLOATING OP AIM WINDOW  (draggable, toggled by J)
+-- ================================================================
+local opAimFloatGui=Instance.new("ScreenGui"); opAimFloatGui.Name="DenzelOPAim"
+opAimFloatGui.ResetOnSpawn=false; opAimFloatGui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+opAimFloatGui.DisplayOrder=997; opAimFloatGui.Parent=L:WaitForChild("PlayerGui")
+
+local opAimFloat=Instance.new("Frame"); opAimFloat.Name="OPAimBar"
+opAimFloat.Size=UDim2.new(0,200,0,32)
+opAimFloat.Position=UDim2.new(0.5,-100,1,-80)
+opAimFloat.BackgroundColor3=_C.BG_MAIN; opAimFloat.BackgroundTransparency=0.1
+opAimFloat.BorderSizePixel=0; opAimFloat.Active=true; opAimFloat.Draggable=true
+opAimFloat.Visible=false; opAimFloat.Parent=opAimFloatGui
+Instance.new("UICorner",opAimFloat).CornerRadius=UDim.new(0,8)
+
+local opAimAc=Instance.new("Frame"); opAimAc.Size=UDim2.new(0,3,0,18)
+opAimAc.Position=UDim2.new(0,5,0.5,-9); opAimAc.BorderSizePixel=0; opAimAc.Parent=opAimFloat
+Instance.new("UICorner",opAimAc).CornerRadius=UDim.new(1,0); regBG(opAimAc)
+
+local opAimLbl=Instance.new("TextLabel"); opAimLbl.Size=UDim2.new(1,-60,1,0)
+opAimLbl.Position=UDim2.new(0,14,0,0); opAimLbl.BackgroundTransparency=1
+opAimLbl.TextColor3=_C.TXT_PRI; opAimLbl.TextSize=10; opAimLbl.Font=Enum.Font.GothamBold
+opAimLbl.TextXAlignment=Enum.TextXAlignment.Left; opAimLbl.Text="OP Aim  [J]"; opAimLbl.Parent=opAimFloat
+
+local opAimToggleBtn=Instance.new("TextButton"); opAimToggleBtn.Size=UDim2.new(0,46,0,22)
+opAimToggleBtn.Position=UDim2.new(1,-50,0.5,-11); opAimToggleBtn.BorderSizePixel=0
+opAimToggleBtn.TextSize=9; opAimToggleBtn.Font=Enum.Font.GothamBold
+opAimToggleBtn.Text="OFF"; opAimToggleBtn.Parent=opAimFloat
+Instance.new("UICorner",opAimToggleBtn).CornerRadius=UDim.new(0,5)
+
+updateOPAimBtn = function()
+    opAimToggleBtn.BackgroundColor3 = VS.AimEnabledOP and _C.ACCENT or _C.BG_BTN
+    opAimToggleBtn.TextColor3 = VS.AimEnabledOP and Color3.fromRGB(255,255,255) or _C.TXT_SEC
+    opAimToggleBtn.Text = VS.AimEnabledOP and "ON" or "OFF"
+end
+updateOPAimBtn()
+opAimToggleBtn.MouseButton1Click:Connect(function()
+    VS.AimEnabledOP = not VS.AimEnabledOP
+    if not VS.AimEnabledOP then pcall(clearAllAimLinesOP) end
+    updateOPAimBtn(); pcall(refreshAllPills)
+    showNotif(VS.AimEnabledOP and "OP Aim ON" or "OP Aim OFF", VS.AimEnabledOP)
+end)
+
+UserInputService.InputBegan:Connect(function(inp,gp)
+    if gp then return end
+    if inp.KeyCode==KB.ToggleMenu then if GUI_OPEN then hideGUI() else showGUI() end; return end
+    if inp.KeyCode==KB.ToggleKeybind then
+        if UI_OPTS.KeybindList and toggleKbOverlay then toggleKbOverlay() end; return
+    end
+    if inp.KeyCode==Enum.KeyCode.J then
+        opAimFloat.Visible = not opAimFloat.Visible
+        showNotif(opAimFloat.Visible and "OP Aim window open" or "OP Aim window closed", opAimFloat.Visible)
+        return
+    end
+    if inp.KeyCode==KB.ToggleDribble then
+        if S.EnabledAnim and animToggleRef then
+            S.EnabledAnim=false; animToggleRef.SetState(false); showNotif("Auto Dribble [Anim] OFF",false)
+        elseif S.EnabledNoAnim and noAnimToggleRef then
+            S.EnabledNoAnim=false; noAnimToggleRef.SetState(false); showNotif("Auto Dribble [Silent] OFF",false)
+        end
+    end
+end)
+
+-- ================================================================
+--  INTRO
+-- ================================================================
+task.spawn(function()
+    local snd=Instance.new("Sound"); snd.SoundId="rbxassetid://6958727243"
+    snd.Volume=0.55; snd.Parent=L.PlayerGui; task.wait(0.1); snd:Play()
+    game:GetService("Debris"):AddItem(snd,4); main.Visible=true
+    TweenService:Create(uiScale,TweenInfo.new(0.36,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{Scale=1}):Play()
+    task.wait(0.8); showNotif("Denzel's Comfort v9.3 — discord: denzel.natsuki",nil)
+end)
+
+-- ================================================================
+--  RENDER LOOP
+-- ================================================================
+local openTime=tick(); local plRefreshTimer=0; local uiThrottle=0
+RunService.RenderStepped:Connect(function(dt)
+    if not screenGui.Parent then return end
+
+    -- Visuals run every frame (60fps)
+    pcall(updateVisuals)
+
+    -- UI label updates throttled to ~15fps (every 0.066s) to save CPU
+    uiThrottle = uiThrottle + dt
+    if uiThrottle < 0.066 then return end
+    uiThrottle = 0
+
+    local e   = tick() - openTime
+    local tStr= string.format("%02d:%02d:%02d",math.floor(e/3600),math.floor(e/60)%60,math.floor(e%60))
+    local fStr= (dt>0 and math.floor(1/dt) or 0).." FPS"
+    local mStr= math.floor(GetPing()*1000).." MS"
+    -- topbar dummies (hidden but kept for compat)
+    timeLbl.Text=tStr; fpsLbl.Text=fStr; msLbl.Text=mStr
+    -- stats widget
+    if statsWidget_timeLbl then statsWidget_timeLbl.Text=tStr end
+    if statsWidget_fpsLbl  then statsWidget_fpsLbl.Text=fStr  end
+    if statsWidget_msLbl   then statsWidget_msLbl.Text=mStr   end
+    if statsWidget_nameLbl then
+        statsWidget_nameLbl.Text = UI_OPTS.Anonymous and "incognito user" or L.Name
+    end
+    -- quick icons sync
+    for _,qi in ipairs(quickIcons) do qi.updIcon() end
+    -- player list refresh every 3s
+    plRefreshTimer = plRefreshTimer + 0.066
+    if plRefreshTimer >= 3 then
+        plRefreshTimer = 0
+        if refreshPlayerList then pcall(refreshPlayerList) end
+    end
+end)
+
+task.spawn(function() if refreshPlayerList then refreshPlayerList() end end)
+
+-- ================================================================
+--  REGISTER CLEANUP  — called if script is re-executed
+-- ================================================================
+local function doFullCleanup()
+    pcall(function()
+        hideTraj(); hidePred(); clearAllAimLines(); clearAllAimLinesOP(); hideGKMarker()
+        for _,bb in pairs(styleBBs) do pcall(function() bb:Destroy() end) end
+        pcall(function() trajFolder:Destroy() end)
+        pcall(function() _AM.folder:Destroy() end)
+        pcall(function() _AO.folder:Destroy() end)
+        pcall(function() predFolder:Destroy() end)
+        pcall(function() gkFolder:Destroy() end)
+        pcall(function() _VI.folder:Destroy() end)
+        pcall(function() applyBlur(false); applyDarkBG(false) end)
+    end)
+    -- destroy all GUIs
+    for _, name in ipairs({"DenzelGUI","DenzelNotifs","DenzelStats","DenzelWM","DenzelOPAim"}) do
+        local g = game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")
+        if g then
+            local gui = g:FindFirstChild(name)
+            if gui then pcall(function() gui:Destroy() end) end
+        end
+    end
+    -- destroy workspace folders
+    for _, name in ipairs({"Traj","BallPred","GKHelper","AimLines","AimLinesOP","ShotArrow"}) do
+        local f = workspace:FindFirstChild(name)
+        if f then pcall(function() f:Destroy() end) end
+    end
+end
+getgenv()._DenzelComfortCleanup = doFullCleanup
+
+-- created by denzel - owner for help denzel.natsuki on discord
